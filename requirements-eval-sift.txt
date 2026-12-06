@@ -14,6 +14,7 @@
 #   boxmot          external/daaam-boxmot (nicogorlo/boxmot @ 1dfa11e), --no-deps
 #   cross-episode-sim  editable, this repository
 absl-py==2.4.0
+accelerate==1.10.1
 addict==2.4.0
 aiohappyeyeballs==2.6.2
 aiohttp==3.14.1
@@ -26,6 +27,7 @@ asttokens==3.0.2
 attrs==26.1.0
 beaker-py==2.7.0
 beautifulsoup4==4.15.0
+bitsandbytes==0.47.0
 blinker==1.9.0
 boto3==1.43.36
 botocore==1.43.36
@@ -184,6 +186,7 @@ opt_einsum==3.4.0
 packaging==26.3
 pandas==3.1.0
 parso==0.8.7
+peft==0.17.1
 pexpect==4.9.0
 pillow==13.0.0
 pip==24.0

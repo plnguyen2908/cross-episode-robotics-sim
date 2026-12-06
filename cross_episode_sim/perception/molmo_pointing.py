@@ -1,4 +1,4 @@
-"""RGB-only Molmo2 pointing proposals; points never authorize robot motion."""
+"""RGB-only pointing proposals (fine-tuned Qwen3-VL by default, Molmo2); points never authorize robot motion."""
 import json
 import re
 import time
@@ -14,9 +14,24 @@ def parse_points(text, width, height):
     return result
 
 
+_ROUTES=set()
+
+
 class MolmoPointer:
+    """Pointing entry point. Default (POINTING_MODEL=qwen): the fine-tuned Qwen3-VL pointer (qwen_pointing.py, service
+    kind qwen_point) for its trained vocabulary, Molmo2 for every other prompt. POINTING_MODEL=molmo: Molmo2 everywhere;
+    qwen_all: every prompt to Qwen."""
     def __init__(self, model='allenai/Molmo2-4B', device='cuda:0'):
+        import os
         from .rpc import configured_client
+        self.mode=os.environ.get('POINTING_MODEL','qwen')
+        if self.mode not in ('qwen','qwen_all','molmo'):raise ValueError(f'POINTING_MODEL must be qwen, qwen_all or molmo, not {self.mode!r}')
+        self.qwen=None
+        if self.mode!='molmo':
+            self.qwen=configured_client('qwen_point')
+            if self.qwen is None:
+                raise RuntimeError('POINTING_MODEL=%s needs a qwen_point endpoint in SENSOR_MODEL_ENDPOINTS '
+                                   '(scripts/serve_sensor_model.py --kind qwen_point); set POINTING_MODEL=molmo for Molmo2'%self.mode)
         self.remote=configured_client('molmo')
         if self.remote is not None:return
         import torch
@@ -27,6 +42,17 @@ class MolmoPointer:
 
     def point(self,image,target):
         from .target_language import visual_target_text
+        if getattr(self,'qwen',None) is not None:
+            from .qwen_pointing import qwen_query
+            label=qwen_query(target)
+            if label is None and self.mode=='qwen_all':label=visual_target_text(target)
+            if label is not None:
+                import numpy as np
+                key=(label,str(target)[:80])
+                if key not in _ROUTES:_ROUTES.add(key);print(f'POINT_ROUTE qwen {label!r} <- {str(target)[:80]!r}',flush=True)
+                return self.qwen.call(image=np.asarray(image),label=label)
+            key=('molmo',str(target)[:80])
+            if key not in _ROUTES:_ROUTES.add(key);print(f'POINT_ROUTE molmo <- {str(target)[:80]!r}',flush=True)
         target=visual_target_text(target)
         if self.remote is not None:
             import numpy as np

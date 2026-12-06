@@ -8,7 +8,13 @@ from cross_episode_sim.perception.rpc import start_server
 def build(kind,args):
     # Prevent a model in this worker from calling its own configured endpoint.
     os.environ.pop('SENSOR_MODEL_ENDPOINTS',None)
+    if kind=='qwen_point':
+        from cross_episode_sim.perception.qwen_pointing import QwenPointModel
+        model=QwenPointModel(args.adapter,device=args.device)
+        print(f'qwen_point adapter {model.adapter}',flush=True)
+        return lambda r:model.point(Image.fromarray(r['image']),r['label'])
     if kind=='molmo':
+        os.environ['POINTING_MODEL']='molmo'  # the Molmo2 worker itself never routes to Qwen
         from cross_episode_sim.perception.molmo_pointing import MolmoPointer
         model=MolmoPointer(device=args.device)
         return lambda r:model.point(Image.fromarray(r['image']),r['target'])
@@ -59,9 +65,10 @@ def build(kind,args):
 
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--kind',required=True,choices=['molmo','qwen','fastsam','m2t2','graspgenx','onering'])
+    p.add_argument('--kind',required=True,choices=['qwen_point','molmo','qwen','fastsam','m2t2','graspgenx','onering'])
     p.add_argument('--port',required=True,type=int);p.add_argument('--device',default='cuda:0')
     p.add_argument('--checkpoint');p.add_argument('--output',default='runs/onering_service')
+    p.add_argument('--adapter',help='qwen_point: LoRA adapter dir or HF repo (default: the pinned cross-episodic-sim-qwen3vl-pointer)')
     a=p.parse_args();handler=build(a.kind,a)
     server,port=start_server(handler,f'127.0.0.1:{a.port}')
     print(f'READY {a.kind} 127.0.0.1:{port}',flush=True)

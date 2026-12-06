@@ -2,7 +2,7 @@
 
     source eval_env.sh
     .venv-sift/bin/python scripts/check_eval_services.py --base-port 52000 --gpu 0 \
-        [--kinds fastsam m2t2 graspgenx qwen molmo] [--vlm-device cpu]
+        [--kinds fastsam m2t2 graspgenx qwen molmo qwen_point] [--vlm-device cpu]
 
 Uses the same command lines as the evaluation (scripts/serve_sensor_model.py with
 .venv-sift, .venv-m2t2 and .venv-graspgenx) on ports base-port, base-port+1, ...;
@@ -41,6 +41,8 @@ def request(kind):
         return dict(images=[img], prompt='What color is the square? Answer with one word.', max_new_tokens=8)
     if kind == 'molmo':
         return dict(image=img, target='the blue square')
+    if kind == 'qwen_point':
+        return dict(image=img, label='blue cup')
     raise ValueError(kind)
 
 
@@ -55,7 +57,7 @@ def summary(result):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('--kinds', nargs='+', default=['fastsam', 'm2t2', 'graspgenx', 'qwen', 'molmo'])
+    p.add_argument('--kinds', nargs='+', default=['fastsam', 'm2t2', 'graspgenx', 'qwen', 'molmo', 'qwen_point'])
     p.add_argument('--base-port', type=int, default=52000)
     p.add_argument('--gpu', default='0')
     p.add_argument('--vlm-device', default='cuda:0', help='device for qwen/molmo (cuda:0 or cpu)')
@@ -72,7 +74,7 @@ def main():
         exe = {'m2t2': '.venv-m2t2/bin/python', 'graspgenx': '.venv-graspgenx/bin/python'}.get(kind, '.venv-sift/bin/python')
         cmd = [str(ROOT/exe), '-u', 'scripts/serve_sensor_model.py', '--kind', kind, '--port', str(port),
                '--output', str(a.output/kind)]
-        if kind in ('qwen', 'molmo'):
+        if kind in ('qwen', 'molmo', 'qwen_point'):
             cmd += ['--device', a.vlm_device]
         if kind == 'fastsam':
             cmd += ['--checkpoint', os.environ.get('FASTSAM_CHECKPOINT', str(ROOT/'external/DAAAM/checkpoints/fastsam/FastSAM-s.pt'))]

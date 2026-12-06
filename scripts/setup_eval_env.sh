@@ -211,6 +211,10 @@ for repo, rev in (('Qwen/Qwen3-VL-8B-Instruct', '0c351dd01ed87e9c1b53cbc748cba10
                   ('allenai/Molmo2-4B', '042abfa7a38879a376cec03d949eff0aefaa0600')):
     if skip: print('SKIP_HF_MODELS=1: not downloading', repo); continue
     print(repo, '->', snapshot_download(repo, revision=rev)); pin_main(repo, rev)
+# Default pointer: LoRA adapter for Qwen3-VL-8B (cross_episode_sim/perception/qwen_pointing.py, ~175 MB).
+from cross_episode_sim.perception.qwen_pointing import DEFAULT_ADAPTER, DEFAULT_ADAPTER_REVISION
+print(DEFAULT_ADAPTER, '->', snapshot_download(DEFAULT_ADAPTER, revision=DEFAULT_ADAPTER_REVISION))
+pin_main(DEFAULT_ADAPTER, DEFAULT_ADAPTER_REVISION)
 PY
 
 # ---------------------------------------------------------------- MolmoSpaces resources

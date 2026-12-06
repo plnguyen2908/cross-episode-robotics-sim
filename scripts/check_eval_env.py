@@ -98,7 +98,8 @@ def sift():
         import molmo_spaces, daaam, transformers, cv2  # noqa: F401
         from cross_episode_sim.evaluation import sensor_household  # noqa: F401
         from cross_episode_sim.evaluation.articulated_scene import load_saved_scene  # noqa: F401
-        from cross_episode_sim.perception import daaam_grounding, molmo_pointing  # noqa: F401
+        from cross_episode_sim.perception import daaam_grounding, molmo_pointing, qwen_pointing  # noqa: F401
+        import peft, bitsandbytes  # noqa: F401  (qwen_point service)
         from daaam.segmentation.services import SegmentationService  # noqa: F401
         return (f'molmo_spaces from {Path(molmo_spaces.__file__).parent}, transformers {transformers.__version__}, '
                 f'cv2 {cv2.__version__}')

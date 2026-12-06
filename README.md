@@ -67,13 +67,25 @@ requirements (`.venv-sift` main runtime, `.venv-m2t2`, `.venv-graspgenx`), plus 
 Hydra, which maps cups and bowls when navigating to them (a conda lock installed with a pinned micromamba, and
 pinned MIT-SPARK sources compiled into `.tools/hydra_ws`). It also compiles M2T2's CUDA op,
 downloading a CUDA 12.6 compiler if no `nvcc` 12.x is found. Then it downloads the model weights at
-pinned revisions (Qwen3-VL-8B, Molmo2-4B, M2T2, GraspGen-X, FastSAM) and the MolmoSpaces resources
+pinned revisions (Qwen3-VL-8B, our Qwen3-VL pointing adapter, Molmo2-4B, M2T2, GraspGen-X, FastSAM) and the MolmoSpaces resources
 (~13 GB) into `.venv-eval-cache/`, so offline compute nodes work. It writes `eval_env.sh` and ends with a
 self-check (`scripts/check_eval_env.py`: CUDA, EGL rendering, Open3D/pycolmap CUDA, cuRobo IK,
 model loading). Re-running continues after a failure. Requirements and knobs (`HF_HOME`,
 `CUDA_HOME`, `SKIP_HF_MODELS`, ...) are listed at the top of the script.
 `.venv-sift/bin/python scripts/check_eval_services.py --base-port 52000 --gpu 0` optionally starts each
 model service once, sends one request and stops it.
+
+**Pointing (2026-12-06):** the default pointer is our fine-tuned Qwen3-VL-8B LoRA
+([plnguyen2908/cross-episodic-sim-qwen3vl-pointer](https://huggingface.co/plnguyen2908/cross-episodic-sim-qwen3vl-pointer),
+service `qwen_point`, started by `scripts/start_eval_services.sh`) for fixture handles, the dining table, baskets and
+household objects; Molmo2 still answers the other prompts (stove knobs, buttons, room doors). Offline on 4,412
+onboard test frames: 95% of points on target vs Molmo2's 77% (handles 95% vs 26%). `POINTING_MODEL=molmo` restores
+Molmo2 everywhere. An environment set up before this change needs the adapter and three packages once:
+
+```bash
+uv pip install --python .venv-sift/bin/python --no-deps accelerate==1.10.1 bitsandbytes==0.47.0 peft==0.17.1
+HF_HUB_OFFLINE=0 .venv-sift/bin/python -c 'from cross_episode_sim.perception.qwen_pointing import resolve_adapter; print(resolve_adapter())'
+```
 
 ### 2. Download and prepare the test data (once, ~110 GB download)
 

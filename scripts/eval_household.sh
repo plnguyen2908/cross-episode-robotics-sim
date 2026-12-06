@@ -23,7 +23,7 @@
 # other houses' text memory only). --memory-limits = 45 wall min, 20 simulated min, 100 calls.
 # Service addresses: SERVICE_ENDPOINTS_FILE (scripts/start_eval_services.sh), else the defaults below.
 # Needs the model services (Qwen 51500, Molmo 51501, FastSAM 51502, M2T2 51503,
-# GraspGen-X 51586) and .venv-sift / external/* set up as for the fix trees.
+# GraspGen-X 51586, Qwen pointer 51520) and .venv-sift / external/* set up as for the fix trees.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 memory_nav=0;memory_skip=0;source_dir="";gpu=2;output="";raw=0;planner=recipe;planner_endpoint=127.0.0.1:51510;wall_min="";sim_min="";max_calls="";text_memory="";memory_style=""
@@ -65,11 +65,17 @@ esac
 # Model service addresses: SERVICE_ENDPOINTS_FILE (written by scripts/start_eval_services.sh)
 # or the defaults of the shared services on our machine. Qwen planners also get their
 # own planner worker (--planner-endpoint / the file's qwen_planner); GPT planners use the API.
-endpoints=$(python3 - "$task" "$planner" "$planner_endpoint" "${SERVICE_ENDPOINTS_FILE:-}" "$memory_nav" <<'PYEOF'
+# Default pointer: the fine-tuned Qwen3-VL service (kind qwen_point, default 51520) for handles, the dining table,
+# baskets and objects; Molmo2 for other prompts. POINTING_MODEL=molmo uses Molmo2 everywhere.
+export POINTING_MODEL=${POINTING_MODEL:-qwen}
+endpoints=$(python3 - "$task" "$planner" "$planner_endpoint" "${SERVICE_ENDPOINTS_FILE:-}" "$memory_nav" "$POINTING_MODEL" <<'PYEOF'
 import json,sys
-task,planner,planner_endpoint,path,memory_nav=sys.argv[1:]
+task,planner,planner_endpoint,path,memory_nav,pointing=sys.argv[1:]
 e={"qwen":"127.0.0.1:51500","molmo":"127.0.0.1:51501","fastsam":"127.0.0.1:51502","m2t2":"127.0.0.1:51503","graspgenx":"127.0.0.1:51586"}
 if path:e.update(json.load(open(path)))
+else:e["qwen_point"]="127.0.0.1:51520"
+if pointing=="molmo":e.pop("qwen_point",None)
+elif "qwen_point" not in e:sys.exit("POINTING_MODEL=%s needs a qwen_point service in %s (scripts/start_eval_services.sh starts it); POINTING_MODEL=molmo uses Molmo2"%(pointing,path))
 planner_address=e.pop("qwen_planner",None) or planner_endpoint
 # OneRING is not used except for pots without memory navigation ("scan" = the scan fallback, no model).
 if task!="warm_two_pots" or memory_nav=="1":e["onering"]="scan"

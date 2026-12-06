@@ -9,20 +9,23 @@
 #
 # Services (gRPC, localhost):            GPU memory   weights (downloaded to HF_HOME)
 #   qwen      perception VLM              ~23 GB       Qwen/Qwen3-VL-8B-Instruct
-#   molmo     pointing                    ~11 GB       allenai/Molmo2-4B
+#   qwen_point pointing (default pointer)  ~7 GB       Qwen/Qwen3-VL-8B-Instruct in 4-bit + LoRA
+#                                                      plnguyen2908/cross-episodic-sim-qwen3vl-pointer
+#   molmo     pointing (other prompts)    ~11 GB       allenai/Molmo2-4B
 #   fastsam   segmentation                 ~4 GB       external/DAAAM/checkpoints/fastsam/FastSAM-s.pt
 #   m2t2      grasp proposals              ~1 GB       wentao-yuan/m2t2 (m2t2.pth)
 #   graspgenx grasp proposals              ~2 GB       GraspGen-X checkpoints (setup_eval_env.sh)
 #   qwen_planner (only --qwen-planner,    ~20 GB       Qwen/Qwen3-VL-8B-Instruct, a second copy
 #     i.e. --planner qwen_*; GPT planners use the OpenAI API instead)
-# GPU placement: one GPU (80 GB) holds all of them (~41 GB, ~61 GB with
-# --qwen-planner). With several GPUs: qwen on the 1st, molmo/fastsam/m2t2/
+# GPU placement: one GPU (80 GB) holds all of them (~48 GB, ~68 GB with
+# --qwen-planner). With several GPUs: qwen on the 1st, qwen_point/molmo/fastsam/m2t2/
 # graspgenx on the 2nd, qwen_planner on the 3rd (fewer GPUs wrap around).
 # --sets N starts N independent copies ("service sets"), set k entirely on GPU
-# k of --gpus (cycled) with ports base+10k..base+10k+5 and its own
+# k of --gpus (cycled) with ports base+10k..base+10k+6 and its own
 # <out>/set_<k>/endpoints.json, so each running episode can use its own set
-# (scripts/eval_households.py --endpoints). One set needs ~41 GB (~61 GB with
+# (scripts/eval_households.py --endpoints). One set needs ~48 GB (~68 GB with
 # --qwen-planner): one set per 80 GB GPU, plus that GPU's episodes (~1.2 GB each).
+# POINTING_MODEL=molmo skips qwen_point (Molmo2 answers every pointing prompt).
 # Ctrl-C / SIGTERM stops every service this script started.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -38,7 +41,7 @@ while [ $# -gt 0 ]; do
     --qwen-planner) planner=1;shift;;
     --sets) sets=$2;shift 2;;
     --ready-timeout) timeout=$2;shift 2;;
-    -h|--help) sed -n 2,24p "$0";exit 0;;
+    -h|--help) sed -n 2,29p "$0";exit 0;;
     *) echo "unknown argument $1";exit 2;;
   esac
 done
@@ -75,6 +78,7 @@ for ((k=0; k<sets; k++)); do
   start $k "$dir" m2t2      m2t2      "$g1" $((p+3)) .venv-m2t2/bin/python --checkpoint "$M2T2"
   start $k "$dir" graspgenx graspgenx "$g1" $((p+4)) .venv-graspgenx/bin/python
   if [ "$planner" = 1 ]; then start $k "$dir" qwen_planner qwen "$g2" $((p+5)) .venv-sift/bin/python; fi
+  [ "${POINTING_MODEL:-qwen}" = molmo ] || start $k "$dir" qwen_point qwen_point "$g1" $((p+6)) .venv-sift/bin/python
 done
 # Wait for "READY <kind> <address>" from every service (first start downloads weights).
 deadline=$(( $(date +%s) + timeout ))
