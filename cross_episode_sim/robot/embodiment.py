@@ -5,9 +5,10 @@ adding robot-name conditionals throughout navigation and manipulation code.
 """
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from functools import cached_property
 
 from cross_episode_sim.robot.profile import (
-    FRANKA_TIDYBOT, RBY1M, RobotProfile, validate)
+    FRANKA_TIDYBOT, LINEARBOT, RBY1M, RobotProfile, validate)
 
 
 class RobotCapabilityError(RuntimeError):
@@ -399,7 +400,42 @@ class TidyBotFrankaEmbodiment(RobotEmbodiment):
                           contype=0, conaffinity=0)
 
 
+class LinearBotEmbodiment(RobotEmbodiment):
+    """Native dual-arm robot, with the right arm exposed to the single-arm API."""
+    profile = LINEARBOT
+    capabilities = RobotCapabilities(holonomic_base=True)
+
+    @cached_property
+    def _config(self):
+        from molmo_spaces.configs.robot_configs import LinearBotConfig
+        from cross_episode_sim.robot.linearbot_assets import linearbot_asset_dir
+        return LinearBotConfig(robot_dir=linearbot_asset_dir())
+
+    def robot_config(self):
+        return self._config
+
+    def initialize(self, model, data, base_pose):
+        super().initialize(model, data, base_pose)
+        ns = self.profile.namespace
+        home = self._config.init_qpos
+        targets = {"lift_joint": home["lift"][0]}
+        for side, suffix in (("left", "L"), ("right", "R")):
+            values = [*home[f"{side}_arm"], *home[f"{side}_gripper"]]
+            targets.update({f"joint{i}_{suffix}": value for i, value in enumerate(values, 1)})
+        for joint, value in targets.items():
+            actuator = model.actuator(ns + joint + "_act")
+            low, high = actuator.ctrlrange
+            value = min(max(value, low), high)
+            data.joint(ns + joint).qpos[0] = value
+            data.actuator(ns + joint + "_act").ctrl[0] = value
+
+    def command_gripper(self, data, value):
+        for i in (7, 8):
+            data.actuator(self.profile.namespace + f"joint{i}_R_act").ctrl[0] = value
+
+
 _REGISTRY = {
+    'linearbot': LinearBotEmbodiment,
     'rby1m': RBY1Embodiment,
     'franka_tidybot': TidyBotFrankaEmbodiment,
 }

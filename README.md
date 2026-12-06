@@ -609,6 +609,28 @@ successful physical branch. A recovered demo is not evidence of single-attempt
 online-policy success. Keep rejection provenance when reporting reliability.
 Machine-local `runs/` links in engineering notes are not portable GitHub assets.
 
+## LinearBot in household scenes
+
+Select `robot="linearbot"` in `cross_episode_sim.controller.house_scene.make_house` to spawn the dual-arm YAM robot with its lift, grippers and holonomic base. The loader downloads an immutable revision of the [private LinearBot asset dataset](https://huggingface.co/datasets/plnguyen2908/linearbot-assets) into the Hugging Face cache on first use. Use an account with read access. You can also point `CES_LINEARBOT_DIR` directly at an unpacked folder containing `linearbot_holobase.xml` and `assets/`.
+
+From the project simulation environment, with the [data bundle](scripts/install_data.py) installed for the breakfast house:
+
+```bash
+hf auth login
+python -m cross_episode_sim.robot.linearbot_assets
+MUJOCO_GL=egl python -m cross_episode_sim.robot.preview_linearbot --output linearbot_house.png
+```
+
+The scene builder uses the LinearBot implementation in the MolmoSpaces fork pinned in `pyproject.toml`. The legacy evaluation environment pins a different MolmoSpaces revision. To run the preview in that environment, expose the project fork for this command:
+
+```bash
+git clone https://github.com/cortexairobot/molmospaces.git external/molmospaces-linearbot
+git -C external/molmospaces-linearbot checkout d03a259e5df4ab0079e93b0d03216754dee0b627
+PYTHONPATH="$PWD/external/molmospaces-linearbot:$PWD" MUJOCO_GL=egl .venv-sift/bin/python -m cross_episode_sim.robot.preview_linearbot --output linearbot_house.png
+```
+
+The authored top camera moves with the lift. Both wrist cameras are retained. The benchmark observation pair uses its base-fixed navigation mast and the right wrist camera optics. The household smoke test covers asset loading, rendering and actuator motion. Full navigation, manipulation and composite rollouts on LinearBot still need qualification.
+
 ## Code ownership and extension points
 
 | Layer | Entry points | Contract |

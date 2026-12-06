@@ -54,6 +54,7 @@ class RobotProfile:
     pickup_distance_m: float = .60
     adaptive_grasp_aperture: bool = True
     notes: str = ""
+    native_wrist_camera: str | None = None
 
     @property
     def has_torso(self) -> bool:
@@ -148,8 +149,22 @@ MOBILE_FRANKA = RobotProfile(
 FRANKA_TIDYBOT = replace(MOBILE_FRANKA, name="franka_tidybot")
 
 
+LINEARBOT = RobotProfile(
+    name="linearbot", namespace="robot_0/",
+    base_joints=("base_x", "base_y", "base_theta"),
+    base_actuators=("base_x_act", "base_y_act", "base_theta_act"),
+    arm_joints=tuple(f"joint{i}_R" for i in range(1, 7)),
+    arm_actuators=tuple(f"joint{i}_R_act" for i in range(1, 7)),
+    tcp_site="grasp_site_R", gripper_actuator="joint7_R_act",
+    finger_bodies=("tip_left_R", "tip_right_R"),
+    gripper_open=-.0475, gripper_close=0., gripper_stroke_m=.095,
+    torso_joints=("lift_joint",), torso_actuators=("lift_joint_act",),
+    travel_posture=(0.,) * 6, native_wrist_camera="right_cam",
+)
+
+
 PROFILES = {profile.name: profile
-            for profile in (RBY1M, MOBILE_FRANKA, FRANKA_TIDYBOT)}
+            for profile in (RBY1M, MOBILE_FRANKA, FRANKA_TIDYBOT, LINEARBOT)}
 
 
 def profile_for(name: str) -> RobotProfile:

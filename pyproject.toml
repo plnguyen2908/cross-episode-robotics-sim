@@ -13,6 +13,7 @@ authors = [{ name = "Le Thien Phuc Nguyen" }]
 dependencies = [
     "molmo-spaces @ git+https://github.com/cortexairobot/molmospaces@d03a259e5df4ab0079e93b0d03216754dee0b627",
     "mujoco==3.5.0",
+    "huggingface_hub>=0.24",
     "nvidia-curobo[cu12] @ git+https://github.com/NVlabs/curobo@a35a708ecfbb26eb9ab2d7ef22c65919c4fae4a9",
     "torch>=2.7",
     "numpy>=2.0",

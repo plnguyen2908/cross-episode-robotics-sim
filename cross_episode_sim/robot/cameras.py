@@ -41,8 +41,13 @@ def install_onboard_cameras(spec, profile, namespace='robot_0/'):
     if spec.camera(namespace+'wrist_cam') is None:
         # Embodiments without an authored wrist camera get a hand-fixed mount.
         # Franka retains its existing authored wrist camera unchanged.
-        site=spec.site(namespace+profile.tcp_site)
-        site.parent.add_camera(name=namespace+'wrist_cam',pos=site.pos,quat=site.quat,fovy=75)
+        if profile.native_wrist_camera:
+            camera = spec.camera(namespace + profile.native_wrist_camera)
+            camera.parent.add_camera(name=namespace + 'wrist_cam', pos=camera.pos,
+                                     quat=camera.quat, fovy=camera.fovy)
+        else:
+            site=spec.site(namespace+profile.tcp_site)
+            site.parent.add_camera(name=namespace+'wrist_cam',pos=site.pos,quat=site.quat,fovy=75)
 
 
 def onboard_camera_names(profile):
