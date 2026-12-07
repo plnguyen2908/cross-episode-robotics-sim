@@ -19,6 +19,8 @@ with lease_gpu('auto') as gpu:
         result=json.loads((folder/'comparison.json').read_text())
         rows=json.loads((folder/'trace.json').read_text());times=np.array([r['time'] for r in rows])
         m=mujoco.MjModel.from_binary_path(str(Path(result['source'])/'model.mjb'));d=mujoco.MjData(m)
+        from cross_episode_sim.robot.cameras import set_onboard_near_clip
+        set_onboard_near_clip(m)  # wrist view must not see through the gripper housing
         renderer=mujoco.Renderer(m,height=480,width=640)
         opt=mujoco.MjvOption();opt.geomgroup[0]=0;opt.sitegroup[:]=0
         font=ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',18)

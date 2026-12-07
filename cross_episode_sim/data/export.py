@@ -105,6 +105,8 @@ def export(runs, output, cameras=DEFAULT_CAMERAS, image_size=(224, 224), stride=
             layout = Layout(model, robot)
             if renderer is not None:
                 renderer.close()
+            from cross_episode_sim.robot.cameras import set_onboard_near_clip
+            set_onboard_near_clip(model)  # wrist view must not see through the gripper housing
             renderer = mujoco.Renderer(model, height=image_size[0], width=image_size[1])
             steps = len(trace)
             demo = group.create_group(f"demo_{index}")

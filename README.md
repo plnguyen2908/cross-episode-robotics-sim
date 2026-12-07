@@ -12,6 +12,10 @@
 > closed while open, tightens the remembered close, and re-acquires tracking after a memory motion. It was tested on
 > our machine (meal-2r-000027 5/5 with forced tracking loss; meal-5r-000024 door shut, food heated, 3/5), not in the
 > clean setup.
+> **Update 2026-12-06:** the wrist camera no longer sees through the gripper (5 mm render near clip; see AGENTS.md).
+> The wrist memory on Hugging Face was re-recorded with it, and the v4 videos are re-rendered. If you downloaded the
+> memory before, pull main and run `python scripts/prepare_eval_data.py --root $DATA --memory` again: it fetches and
+> unpacks only the two changed archives (`wrist_memory`, `wrist_past_holds`, about 4 GB).
 > Release notes: [docs/memory_eval_release.md](docs/memory_eval_release.md).
 
 

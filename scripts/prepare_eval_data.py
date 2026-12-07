@@ -76,8 +76,22 @@ def sha256(path):
 
 
 def download_memory(root, revision='main'):
+    """Small memory files and MANIFEST.json first, then only the archives not yet unpacked at their current sha256
+    (an archive re-published on Hugging Face, e.g. the 2026-12-06 wrist memory, is fetched and unpacked again)."""
     from huggingface_hub import snapshot_download
-    snapshot_download(REPO, repo_type='dataset', revision=revision, local_dir=str(root), allow_patterns=MEMORY_FILES, max_workers=8)
+    small = [x for x in MEMORY_FILES if x != 'memory/archives/*'] + ['memory/archives/MANIFEST.json']
+    snapshot_download(REPO, repo_type='dataset', revision=revision, local_dir=str(root), allow_patterns=small, max_workers=8)
+    archives = root / 'memory' / 'archives'
+    manifest = json.loads((archives / 'MANIFEST.json').read_text())
+    need = [f'memory/archives/{name}' for name, info in sorted(manifest.items()) if not unpacked(archives, name, info)]
+    if need:
+        snapshot_download(REPO, repo_type='dataset', revision=revision, local_dir=str(root), allow_patterns=need, max_workers=8)
+
+
+def unpacked(archives, name, info):
+    """True when this archive was unpacked at the sha256 MANIFEST.json lists now."""
+    done = archives / (name + '.unpacked')
+    return done.exists() and done.read_text().strip() == info['sha256']
 
 
 def unpack_memory(root, delete_archives):
@@ -85,7 +99,7 @@ def unpack_memory(root, delete_archives):
     manifest = json.loads((archives / 'MANIFEST.json').read_text())
     for name, info in sorted(manifest.items()):
         archive = archives / name;done = archives / (name + '.unpacked')
-        if done.exists():continue
+        if unpacked(archives, name, info):continue
         if not archive.exists():raise SystemExit(f'missing {archive}; re-run with --memory to download it')
         if archive.stat().st_size != info['bytes'] or sha256(archive) != info['sha256']:
             raise SystemExit(f'{archive}: size or sha256 differs from MANIFEST.json; delete it and re-run')

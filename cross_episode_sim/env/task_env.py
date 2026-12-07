@@ -87,6 +87,8 @@ class TaskEnv(gym.Env):
         self._grip_range = (profile.gripper_open, profile.gripper_close)
         height, width = self.image_size
         if self.cameras:
+            from cross_episode_sim.robot.cameras import set_onboard_near_clip
+            set_onboard_near_clip(model)  # wrist view must not see through the gripper housing
             self.renderer = mujoco.Renderer(model, height=height, width=width)
         self._steps = 0
         mujoco.mj_forward(model, data)

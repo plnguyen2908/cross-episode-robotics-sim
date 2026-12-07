@@ -75,6 +75,8 @@ def export(root,split,repo_id,fps=15,size=224):
         held=None
         model.vis.global_.offwidth=max(int(model.vis.global_.offwidth),640)
         model.vis.global_.offheight=max(int(model.vis.global_.offheight),480)
+        from cross_episode_sim.robot.cameras import set_onboard_near_clip
+        set_onboard_near_clip(model)  # wrist view must not see through the gripper housing
         with mujoco.Renderer(model,height=480,width=640) as renderer:
             for call_index,call in enumerate(json.loads((run/'skill_calls.json').read_text())):
                 skill=call['skill'];args=call['arguments']

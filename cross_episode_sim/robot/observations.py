@@ -18,7 +18,7 @@ def depth_rgb(depth, maximum=DEPTH_DISPLAY_MAX_M):
 
 def render_onboard_observations(renderer,data,profile,scene_option=None):
     from .cameras import onboard_camera_names,set_onboard_near_clip
-    set_onboard_near_clip(data.model)
+    if getattr(data,'model',None) is not None:set_onboard_near_clip(data.model)  # MjData always has it
     nav,wrist=onboard_camera_names(profile)
     renderer.disable_depth_rendering()
     renderer.update_scene(data,camera=nav,scene_option=scene_option)

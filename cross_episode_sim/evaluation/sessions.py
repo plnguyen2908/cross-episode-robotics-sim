@@ -124,6 +124,8 @@ class ControllerSession:
         self._cameras = cameras
         self._image_size = image_size
         self.kinematics = RobotKinematics(controller.model, controller.data, controller.profile)
+        from cross_episode_sim.robot.cameras import set_onboard_near_clip
+        set_onboard_near_clip(controller.model)  # wrist view must not see through the gripper housing
         self._renderer = mujoco.Renderer(controller.model, height=image_size[0], width=image_size[1]) if cameras else None
         if visual_grounding:
             self.grounding = TargetRegistry(controller.model, controller.manifest['bindings'])

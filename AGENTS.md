@@ -52,6 +52,18 @@ tests before calling a batch ready. Thin poles must retain conservative but
 shape-appropriate planner collision geometry; coarse AABB spheres can falsely
 block otherwise feasible arm motion.
 
+## Wrist camera near clip — user decision, December 6, 2026
+
+Every renderer of the onboard cameras calls `robot.cameras.set_onboard_near_clip(model)`
+(5 mm) before rendering. MolmoSpaces' `base_scene.xml` sets `<map znear="0.001">`, which
+MuJoCo scales by the model extent (3.5–4.5 cm in a house), so the wrist camera used to see
+through the gripper housing 1.4 cm in front of it. Render-only; physics and depth accuracy
+are unchanged. Add the call to any new renderer. The v4 dataset's `composite.mp4` and
+`head_camera.mp4` (all splits) and the wrist memory were re-rendered from the recorded
+states with it (`scripts/rerender_onboard_videos.py --in-place`,
+`scripts/record_wrist_memory.py`); each re-rendered episode has `onboard_rerender.json`.
+This is the one user-approved change to saved v4 files.
+
 ## Demo observation modalities — October 21, 2026 update
 
 Two physical RGB-D cameras produce four synchronized demo panels in a 2×2 grid:

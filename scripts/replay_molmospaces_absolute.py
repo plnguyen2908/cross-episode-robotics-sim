@@ -148,6 +148,8 @@ def render_video(m,d,poses,output):
     import imageio.v2 as imageio
     from cross_episode_sim.robot.observations import depth_rgb
     option=mujoco.MjvOption();option.geomgroup[0]=0;option.sitegroup[:]=0
+    from cross_episode_sim.robot.cameras import set_onboard_near_clip
+    set_onboard_near_clip(m)  # wrist view must not see through the gripper housing
     with mujoco.Renderer(m,height=256,width=256) as renderer, imageio.get_writer(
         str(output/'rollout.mp4'),fps=25,codec='libx264',pixelformat='yuv420p',
         output_params=['-movflags','+faststart']) as writer:
