@@ -25,6 +25,8 @@ class Environment:
         self.initial=json.loads((self.source/'initial_snapshot.json').read_text())
         self.prompt=(self.source/'instruction.txt').read_text().strip()
         self.task=json.loads((self.source/'config.json').read_text())['task']
+        from cross_episode_sim.robot.cameras import set_onboard_near_clip
+        set_onboard_near_clip(self.model)
         self.renderer=mujoco.Renderer(self.model,height=256,width=256)
         self.writer=imageio.get_writer(str(self.output/'rollout.mp4'),fps=25,codec='libx264',pixelformat='yuv420p',output_params=['-movflags','+faststart'])
         self.physics=round(.02/self.model.opt.timestep)

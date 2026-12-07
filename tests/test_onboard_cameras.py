@@ -56,3 +56,15 @@ def test_linearbot_keeps_its_three_authored_cameras():
     install_onboard_cameras(spec, LINEARBOT)
     assert spec.to_xml() == original
     assert onboard_camera_names(LINEARBOT) == ('robot_0/top_cam', 'robot_0/right_cam')
+
+
+def test_onboard_near_clip_is_absolute_and_only_lowers():
+    from cross_episode_sim.robot.cameras import ONBOARD_NEAR_CLIP_M, set_onboard_near_clip
+    big = mujoco.MjModel.from_xml_string('<mujoco><visual><map znear="0.001"/></visual><worldbody>'
+                                         '<geom type="box" size="20 20 .1"/></worldbody></mujoco>')
+    set_onboard_near_clip(big)
+    assert abs(big.vis.map.znear*big.stat.extent-ONBOARD_NEAR_CLIP_M) < 1e-9
+    small = mujoco.MjModel.from_xml_string('<mujoco><visual><map znear="0.001"/></visual><worldbody>'
+                                           '<geom size=".1"/></worldbody></mujoco>')
+    set_onboard_near_clip(small)
+    assert abs(small.vis.map.znear-0.001) < 1e-9  # a small model's near plane is already closer: unchanged

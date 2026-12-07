@@ -7,6 +7,19 @@ NAVIGATION_CAMERA_HEIGHT_M = 1.70  # base-relative; about 17 cm clearance
 NAVIGATION_MAST_X_M = -.40  # rear extension plate, clear of the Franka elbow sweep
 
 ONBOARD_CAMERAS = ('robot_0/navigation_cam', 'robot_0/wrist_cam')
+# Nearest drawn distance of the onboard cameras. MolmoSpaces' base_scene.xml sets <map znear="0.001">, which MuJoCo
+# scales by the model extent: 3.5-4.5 cm in a whole house. The gripper housing starts 1.4 cm in front of the wrist
+# camera, so it was clipped and the wrist RGB-D saw through it (2026-12-06). Render-only; depth error is unchanged
+# (about 1 mm median, both cameras).
+ONBOARD_NEAR_CLIP_M = .005
+
+
+def set_onboard_near_clip(model, near_m=ONBOARD_NEAR_CLIP_M):
+    """Lower the model's render near plane to near_m metres (never raises it). Affects rendering only."""
+    want = near_m / max(float(model.stat.extent), 1e-9)
+    if model.vis.map.znear > want:
+        model.vis.map.znear = want
+    return model
 
 
 def install_onboard_cameras(spec, profile, namespace='robot_0/'):

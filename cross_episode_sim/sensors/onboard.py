@@ -123,6 +123,8 @@ class OnboardSensorInterface:
         # Render synchronized RGB/depth without MSAA; this changes rasterization
         # only, not camera pose, scene geometry, collision, or physical state.
         model.vis.quality.offsamples=0
+        from cross_episode_sim.robot.cameras import set_onboard_near_clip
+        set_onboard_near_clip(model)  # the wrist camera must not see through the gripper housing
         self._renderer=mujoco.Renderer(model,height=height,width=width)
         self._option=mujoco.MjvOption();self._option.geomgroup[0]=0;self._option.sitegroup[:]=0
 
