@@ -417,6 +417,15 @@ class LinearBotEmbodiment(RobotEmbodiment):
     def initialize(self, model, data, base_pose):
         super().initialize(model, data, base_pose)
         ns = self.profile.namespace
+        # RoboCasa hides group 0 collision proxies in RGB-D. LinearBot ships
+        # its visible body meshes in that group. Classify them after compilation
+        # so mesh inertia and collision properties remain as authored.
+        import mujoco
+        for gid in range(model.ngeom):
+            if (model.geom_group[gid] == 0 and
+                    model.geom_type[gid] == mujoco.mjtGeom.mjGEOM_MESH and
+                    model.body(model.geom_bodyid[gid]).name.startswith(ns)):
+                model.geom_group[gid] = 2
         home = self._config.init_qpos
         targets = {"lift_joint": home["lift"][0]}
         for side, suffix in (("left", "L"), ("right", "R")):

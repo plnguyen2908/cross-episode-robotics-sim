@@ -8,6 +8,7 @@ from PIL import Image
 
 from cross_episode_sim.controller.house_scene import make_house
 from cross_episode_sim.paths import DATA_DIR
+from cross_episode_sim.robot.observations import onboard_scene_option
 
 
 def main():
@@ -25,8 +26,7 @@ def main():
     camera.distance = 2.75
     camera.azimuth = args.azimuth
     camera.elevation = -13
-    options = mujoco.MjvOption()
-    options.sitegroup[:] = 0
+    options = onboard_scene_option()
     model.vis.global_.offwidth = max(model.vis.global_.offwidth, 768)
     model.vis.global_.offheight = max(model.vis.global_.offheight, 640)
     with mujoco.Renderer(model, height=640, width=768) as renderer:
