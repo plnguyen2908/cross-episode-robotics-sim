@@ -54,7 +54,7 @@ class RobotProfile:
     pickup_distance_m: float = .60
     adaptive_grasp_aperture: bool = True
     notes: str = ""
-    native_wrist_camera: str | None = None
+    native_observation_pair: tuple[str, str] | None = None
 
     @property
     def has_torso(self) -> bool:
@@ -159,7 +159,7 @@ LINEARBOT = RobotProfile(
     finger_bodies=("tip_left_R", "tip_right_R"),
     gripper_open=-.0475, gripper_close=0., gripper_stroke_m=.095,
     torso_joints=("lift_joint",), torso_actuators=("lift_joint_act",),
-    travel_posture=(0.,) * 6, native_wrist_camera="right_cam",
+    travel_posture=(0.,) * 6, native_observation_pair=("top_cam", "right_cam"),
 )
 
 

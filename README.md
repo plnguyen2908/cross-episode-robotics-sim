@@ -629,7 +629,7 @@ git -C external/molmospaces-linearbot checkout d03a259e5df4ab0079e93b0d03216754d
 PYTHONPATH="$PWD/external/molmospaces-linearbot:$PWD" MUJOCO_GL=egl .venv-sift/bin/python -m cross_episode_sim.robot.preview_linearbot --output linearbot_house.png
 ```
 
-The authored top camera moves with the lift. Both wrist cameras are retained. The benchmark observation pair uses its base-fixed navigation mast and the right wrist camera optics. The household smoke test covers asset loading, rendering and actuator motion. Full navigation, manipulation and composite rollouts on LinearBot still need qualification.
+LinearBot uses its three authored cameras. `robot_0/top_cam` is attached to the lift carriage, and `robot_0/left_cam` and `robot_0/right_cam` are attached to their respective grippers. The two-view observation renderer reads the top and right cameras directly. The left camera is available by name in MuJoCo. The household smoke test covers asset loading, rendering and actuator motion. Full navigation, manipulation and composite rollouts on LinearBot still need qualification.
 
 ## Code ownership and extension points
 

@@ -10,7 +10,13 @@ ONBOARD_CAMERAS = ('robot_0/navigation_cam', 'robot_0/wrist_cam')
 
 
 def install_onboard_cameras(spec, profile, namespace='robot_0/'):
-    """Keep the existing wrist optics; add a rigid, collidable mast on the base."""
+    """Use the native rig when specified, otherwise install the benchmark rig."""
+    native_pair = getattr(profile, 'native_observation_pair', None)
+    if native_pair:
+        for name in native_pair:
+            if spec.camera(namespace + name) is None:
+                raise ValueError(f'Missing authored camera {namespace}{name}')
+        return
     joint_name = namespace + profile.base_joints[-1]
     joint = next((j for j in spec.joints if j.name == joint_name), None)
     if joint is None:
@@ -41,17 +47,13 @@ def install_onboard_cameras(spec, profile, namespace='robot_0/'):
     if spec.camera(namespace+'wrist_cam') is None:
         # Embodiments without an authored wrist camera get a hand-fixed mount.
         # Franka retains its existing authored wrist camera unchanged.
-        if profile.native_wrist_camera:
-            camera = spec.camera(namespace + profile.native_wrist_camera)
-            camera.parent.add_camera(name=namespace + 'wrist_cam', pos=camera.pos,
-                                     quat=camera.quat, fovy=camera.fovy)
-        else:
-            site=spec.site(namespace+profile.tcp_site)
-            site.parent.add_camera(name=namespace+'wrist_cam',pos=site.pos,quat=site.quat,fovy=75)
+        site=spec.site(namespace+profile.tcp_site)
+        site.parent.add_camera(name=namespace+'wrist_cam',pos=site.pos,quat=site.quat,fovy=75)
 
 
 def onboard_camera_names(profile):
-    return (profile.namespace+'navigation_cam', profile.namespace+'wrist_cam')
+    nav, wrist = getattr(profile, 'native_observation_pair', None) or ('navigation_cam', 'wrist_cam')
+    return profile.namespace + nav, profile.namespace + wrist
 
 
 def validate_onboard_cameras(cameras):
