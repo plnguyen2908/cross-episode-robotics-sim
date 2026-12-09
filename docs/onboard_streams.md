@@ -15,8 +15,8 @@ User decision: an episode is its scene description plus what the robot recorded.
 | `wrist_depth.mkv` | wrist metric depth, same format |
 | `onboard_streams.json` | frame counts (verified), timing, cameras, formats |
 
-`composite.mp4` (2x2 grid), `head_camera.mp4` (wrist RGB) and `action_recording/model.mjb` (compiled scene,
-~550 MB) were deleted after each episode's streams were written and their frame counts verified. The 2x2
+`composite.mp4` (2x2 grid), `head_camera.mp4` (wrist RGB) and both copies of the compiled scene
+(`action_recording/model.mjb` and the folder's `model.mjb`, usually hard links, ~550 MB) were deleted after each episode's streams were written and their frame counts verified. The 2x2
 panel is assembled on demand from the four files (`tasks/history_views.compose_panels`; the agent-policy
 history tool `agent_policy/history.stream_panel` serves it). Read depth with
 `scripts/rerender_onboard_videos.read_depth`.

@@ -98,7 +98,7 @@ def read_depth(path, width=640, height=480):
     return mm/DEPTH_SCALE
 
 
-OLD_FILES = ('composite.mp4', 'head_camera.mp4', 'action_recording/model.mjb')
+OLD_FILES = ('composite.mp4', 'head_camera.mp4', 'action_recording/model.mjb', 'model.mjb')   # model.mjb: datagen's copy (usually a hard link)
 
 
 def packets(path):
