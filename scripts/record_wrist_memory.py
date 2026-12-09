@@ -65,10 +65,8 @@ def main():
         dst = a.out/f'{ep}.h5'
         if dst.exists():print('skip', ep, flush=True);continue
         w0 = time.monotonic(); src = Path(PLAN[ep]['source'])/'action_recording'
-        m = mujoco.MjModel.from_binary_path(str(src/'model.mjb'))
-        if a.visuals == 'baked':
-            from scripts.rerender_onboard_videos import load_model
-            m, _ = load_model(src.parent, 'baked')
+        from scripts.rerender_onboard_videos import load_model
+        m, _ = load_model(src.parent, a.visuals)
         d = mujoco.MjData(m)
         with np.load(src/'actions.npz') as z:T, Q = z['time'].copy(), z['qpos'].copy()
         pr = PastRobot(ep, m); times = wanted_times(pr)

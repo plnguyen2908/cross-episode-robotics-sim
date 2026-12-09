@@ -65,3 +65,13 @@ def saved_layout_model(source, old=None):
         settings = apply_controller_settings(model, robot, V4)
     sync_baked_colors(model)
     return model, dict(baked_visuals=info.get('baked_visuals'), controller_settings=settings)
+
+
+def recorded_model(source):
+    """An episode in its recorded layout: action_recording/model.mjb when present (and CES_SCENE_SOURCE allows),
+    else rebuilt from scene.xml + task_manifest.json with the current visuals (CES_VISUALS)."""
+    from cross_episode_sim.evaluation.articulated_scene import use_saved_mjb
+    source = Path(source)
+    if use_saved_mjb(source):
+        return mujoco.MjModel.from_binary_path(str(source/'action_recording/model.mjb'))
+    return saved_layout_model(source)[0]

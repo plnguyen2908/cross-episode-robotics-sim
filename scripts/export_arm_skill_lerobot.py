@@ -62,7 +62,8 @@ def export(root,split,repo_id,fps=15,size=224):
         if not json.loads((run/'report.json').read_text())['success']:raise ValueError('Unsuccessful source')
         cfg=json.loads((run/'config.json').read_text())
         if cfg.get('dataset_split') not in ('train','fine_tuning'):raise ValueError('Test episode prohibited')
-        model=mujoco.MjModel.from_binary_path(str(run/'action_recording/model.mjb'));data=mujoco.MjData(model)
+        from cross_episode_sim.visuals.saved import recorded_model
+        model=recorded_model(run);data=mujoco.MjData(model)
         with np.load(run/'action_recording/initial_state.npz') as z:mujoco.mj_setState(model,data,z['state'],int(z['state_type']))
         with np.load(run/'action_recording/actions.npz') as z:raw={k:z[k] for k in ('time','ctrl','qpos')}
         qids=[int(model.joint(f'robot_0/fr3_joint{i}').qposadr[0]) for i in range(1,8)]
