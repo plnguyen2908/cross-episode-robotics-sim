@@ -2,8 +2,8 @@
 
 User decision, December 8–9, 2026: make the Blender-baked look official in the
 shared scene builder, so datagen, evaluation and every evaluated method see the
-same scene. Saved v4 videos are **not** re-rendered by this change; that needs
-separate approval.
+same scene, and re-render the v4 videos in place with it (approved December 9;
+physics, actions, labels and `model.mjb` unchanged).
 
 ## What changes on screen
 
@@ -61,8 +61,31 @@ for missing keys; phase 2 runs `scripts/blender/bake_meshes.py` and
 `scripts/blender/bake_overlays.py` (`CES_BLENDER_PYTHON` selects the Python
 with `bpy`). Re-running only bakes what is missing.
 
-New datagen houses are not in the cache until baked; until then their scenes
-render plain apart from shared assets (robot, objects, fixtures already baked).
+New scenes bake themselves: when a scene loads with bakes missing from the cache,
+`apply_baked_visuals` runs Blender on them once (`visuals/bake_jobs.bake_missing`,
+one worker, a file lock keeps parallel datagen workers from baking the same house
+twice). A whole house from an empty cache took 2.5 minutes; with the robot,
+objects and fixtures cached, a new house needs only its own surfaces. It needs a
+Python with `bpy` (`CES_BLENDER_PYTHON`); without one, or with
+`CES_BAKE_MISSING=0`, missing parts stay plain with a warning.
+
+## Offline renders of saved episodes
+
+`visuals/saved.saved_layout_model(episode)` rebuilds a saved episode with bakes
+and exactly the saved model's joints, actuators and addresses (fixture joints the
+saved model froze stay frozen; all stove knobs stay), so recorded qpos, ctrl and
+`initial_state.npz` index it as they index `model.mjb`. With `CES_VISUALS=plain`
+it renders pixel-identical to `model.mjb` and steps bit-identically. Used by
+`scripts/rerender_onboard_videos.py` and `scripts/record_wrist_memory.py`
+(both `--visuals baked` by default; `--visuals plain` reproduces the old look).
+The re-render refuses an episode whose bakes are not all cached.
+
+## Distribution
+
+`eval/baked_visuals.tar.zst` on the Hugging Face dataset holds the cache for every
+v4 scene (both layouts). `scripts/prepare_eval_data.py` unpacks it into
+`<root>/baked_visuals` and links `<repo>/data/baked_visuals` to it, so the
+evaluation finds it without settings.
 
 ## Checking
 
@@ -93,7 +116,9 @@ video of both onboard cameras.
 ## v4 status (December 9, 2026)
 
 `scripts/bake_visuals.py --dataset runs/all_open_fixed_v4` baked all 850
-episodes (10 houses): 145 meshes and 2,361 box overlays, 0 failures, 133 MB,
+episodes (10 houses), for the evaluation layout and the saved layout: 3,437
+bakes, 0 failures. The first pass (evaluation layout) took 145 meshes and
+2,361 box overlays, 133 MB,
 about 25 minutes on 4 GPUs. Scanning the episodes took 13.5 minutes and
 the bakes 11.6 minutes. On one episode per house and split (18), checks reported
 identical physics, bit-identical qpos over 500 steps and no missing bakes.

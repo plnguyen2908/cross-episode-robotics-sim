@@ -5,7 +5,12 @@ the same panels with the same encoder settings datagen used (tasks.history_views
 yuv420p, 25 fps). The current renderer settings apply, e.g. robot.cameras.ONBOARD_NEAR_CLIP_M (2026-12-06: the
 wrist camera no longer sees through the gripper housing). Outputs go to OUT/<split>/batches/<round>/<episode>/,
 or with --in-place replace the episode's own videos (the real files behind any symlink; the old videos can be
-re-rendered exactly from the same recording). Each episode gets onboard_rerender.json; finished ones are skipped.
+re-rendered exactly from the same recording with --visuals plain). Each episode gets onboard_rerender.json;
+episodes already rendered with the requested --visuals are skipped.
+
+Default --visuals baked (2026-12-09): the saved layout is rebuilt with Blender-baked visuals
+(cross_episode_sim/visuals/saved.py; same joints, physics and colours; with bakes off it renders pixel-identical
+to model.mjb). Every bake must be in the cache (scripts/bake_visuals.py), otherwise the episode fails.
 
   python scripts/rerender_onboard_videos.py --dataset runs/all_open_fixed_v4 --split fine_tuning --out OUT [--gpu 2]
   python scripts/rerender_onboard_videos.py --dataset runs/all_open_fixed_v4 --split fine_tuning --in-place --shard 0/16
@@ -41,13 +46,28 @@ def writer(path):
                               output_params=['-movflags', '+faststart'])
 
 
-def render(folder, out, check=None):
+def load_model(folder, visuals):
+    """The saved model, or (default) the same layout rebuilt with baked visuals (visuals/saved.py)."""
+    import mujoco
+    old = mujoco.MjModel.from_binary_path(str(folder/'action_recording/model.mjb'))
+    if visuals == 'plain':
+        return old, None
+    os.environ['CES_VISUALS'] = 'baked'
+    from cross_episode_sim.visuals.saved import saved_layout_model
+    model, report = saved_layout_model(folder, old)
+    bv = report['baked_visuals'] or {}
+    if bv.get('missing') or bv.get('mode') != 'baked':
+        raise RuntimeError(f'baked visuals incomplete for {folder.name}: {bv} (run scripts/bake_visuals.py first)')
+    return model, bv
+
+
+def render(folder, out, check=None, visuals='baked'):
     import mujoco
     import numpy as np
     from cross_episode_sim.robot.cameras import ONBOARD_NEAR_CLIP_M
     from cross_episode_sim.tasks.history_views import render_history_views
     rec = folder/'action_recording'
-    m = mujoco.MjModel.from_binary_path(str(rec/'model.mjb')); d = mujoco.MjData(m)
+    m, baked_report = load_model(folder, visuals); d = mujoco.MjData(m)
     with np.load(rec/'actions.npz') as z:
         T, Q = z['time'].copy(), z['qpos'].copy()
     n = frame_count(folder/'composite.mp4')
@@ -87,7 +107,8 @@ def render(folder, out, check=None):
             wc.append_data(composite); wh.append_data(wrist)
     renderer.close()
     os.replace(tmp[0], dst[0]); os.replace(tmp[1], dst[1])
-    meta = dict(source=str(folder.resolve()), frames=n, fps=FPS, near_clip_m=ONBOARD_NEAR_CLIP_M,
+    meta = dict(source=str(folder.resolve()), frames=n, fps=FPS, near_clip_m=ONBOARD_NEAR_CLIP_M, visuals=visuals,
+                baked_visuals=baked_report,
                 physics=False, state_sampling='recorded qpos at the first physics step at or after each frame time',
                 wall_seconds=round(time.monotonic()-start, 1))
     meta['files'] = [str(x) for x in dst]
@@ -105,6 +126,8 @@ def main():
     p.add_argument('--shard', default='0/1', help='i/n: this process renders every n-th episode starting at i')
     p.add_argument('--gpu', help='EGL device for rendering')
     p.add_argument('--check', help='comma list of frame indices: compare with the saved video and exit')
+    p.add_argument('--visuals', choices=('baked', 'plain'), default='baked',
+                   help='baked (default): rebuild the saved layout with Blender-baked visuals; plain: the saved model')
     a = p.parse_args()
     if a.gpu is not None:
         os.environ.setdefault('MUJOCO_GL', 'egl'); os.environ['MUJOCO_EGL_DEVICE_ID'] = a.gpu
@@ -115,10 +138,10 @@ def main():
     for k, folder in enumerate(todo):
         out = None if a.in_place or a.check else a.out/a.split/'batches'/folder.parent.name/folder.name
         done = (Path(os.path.realpath(folder)) if out is None else out)/'onboard_rerender.json'
-        if check is None and done.exists():
+        if check is None and done.exists() and json.loads(done.read_text()).get('visuals', 'plain') == a.visuals:
             continue
         try:
-            meta = render(folder, out, check)
+            meta = render(folder, out, check, a.visuals)
             if meta:print(f'[{k+1}/{len(todo)}] {folder.parent.name}/{folder.name}: {meta["frames"]} frames in '
                           f'{meta["wall_seconds"]:.0f} s', flush=True)
         except Exception as exc:

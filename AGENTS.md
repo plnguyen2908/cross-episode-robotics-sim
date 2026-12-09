@@ -235,5 +235,9 @@ occlusion overlays on boxes, from a content-addressed cache
 (`CES_BAKED_DIR`, `scripts/bake_visuals.py`). They are visual only: never edit
 original geoms beyond hiding meshes in group 3, keep added geoms massless and
 non-colliding, and confirm `scripts/check_baked_visuals.py` reports identical
-physics after changing them. `CES_VISUALS=plain` restores the old look. Saved v4
-videos were rendered without bakes; re-rendering them needs explicit approval.
+physics after changing them. `CES_VISUALS=plain` restores the old look. New
+scenes are baked on first load (Blender, `CES_BLENDER_PYTHON`). User decision,
+December 9: the v4 videos are re-rendered in place with bakes
+(`scripts/rerender_onboard_videos.py`, default `--visuals baked`), and the wrist
+and navigation memory are rebuilt from baked renders; offline renders of saved
+episodes use `visuals/saved.saved_layout_model`.

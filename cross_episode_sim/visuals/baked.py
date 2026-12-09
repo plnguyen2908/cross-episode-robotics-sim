@@ -53,6 +53,11 @@ def enabled():
     return os.environ.get('CES_VISUALS', 'baked').lower() != 'plain'
 
 
+def bake_missing_enabled():
+    """CES_BAKE_MISSING=0 disables baking new geometry while a scene loads (default on; needs Blender)."""
+    return os.environ.get('CES_BAKE_MISSING', '1') != '0'
+
+
 def cache_dir():
     return Path(os.environ.get('CES_BAKED_DIR', DATA_DIR/'baked_visuals'))
 
@@ -327,8 +332,13 @@ def apply_baked_visuals(spec, model, cache=None):
                       RuntimeWarning, stacklevel=2)
         return dict(mode='baked', cache=str(cache), applied=0, missing='no cache')
     from PIL import Image
-    jobs = _Scene(model).jobs()
+    scene = _Scene(model); jobs = scene.jobs()
     pairs = dict(geom_pairs(spec, model))
+    on_demand = None
+    if bake_missing_enabled() and any(not _has(cache, j['key']) for j in jobs):
+        # a house the cache has not seen (new datagen scene): bake it now with Blender, once
+        from cross_episode_sim.visuals.bake_jobs import bake_missing
+        on_demand = bake_missing(scene, model, cache, jobs)
     found = [j for j in jobs if _has(cache, j['key'])]
     missing = {'mesh': 0, 'box': 0}
     for j in jobs:
@@ -409,7 +419,7 @@ def apply_baked_visuals(spec, model, cache=None):
         warnings.warn(f'Baked visuals: {skipped} bakes skipped to stay under {MATERIAL_LIMIT} materials',
                       RuntimeWarning, stacklevel=2)
     return dict(mode='baked', cache=str(cache), applied=sum(applied.values()), applied_by_kind=applied,
-                missing=sum(missing.values()), missing_by_kind=missing, skipped_material_limit=skipped,
+                missing=sum(missing.values()), missing_by_kind=missing, skipped_material_limit=skipped, baked_now=on_demand,
                 materials_added=len(materials)+len(atlases))
 
 

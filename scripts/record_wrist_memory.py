@@ -14,6 +14,7 @@ Output: <out>/<episode>.h5 with time, rgb, depth_m, robot_mask, T_base_optical (
   python scripts/record_wrist_memory.py --out $DATA/memory/wrist_memory [--episodes ...]
 (MEMORY_HISTORY_ROOT / MEMORY_ACTIONS_ROOT select the history plan and recorded commands; evaluation/memory_paths.py)
 2026-12-06: re-recorded with robot.cameras.ONBOARD_NEAR_CLIP_M (the wrist view no longer sees through the gripper).
+2026-12-09: re-recorded with Blender-baked visuals (--visuals baked, the default; same look as the v4 videos).
 """
 import argparse, json, sys, time
 from pathlib import Path
@@ -53,6 +54,8 @@ def wanted_times(pr):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--out', type=Path, required=True); p.add_argument('--episodes', nargs='*')
+    p.add_argument('--visuals', choices=('baked', 'plain'), default='baked',
+                   help='baked (default, 2026-12-09): the saved layout with Blender-baked visuals, as the videos')
     a = p.parse_args(); a.out.mkdir(parents=True, exist_ok=True)
     import h5py, mujoco
     from scripts.test_location_matrix import PLAN
@@ -62,7 +65,11 @@ def main():
         dst = a.out/f'{ep}.h5'
         if dst.exists():print('skip', ep, flush=True);continue
         w0 = time.monotonic(); src = Path(PLAN[ep]['source'])/'action_recording'
-        m = mujoco.MjModel.from_binary_path(str(src/'model.mjb')); d = mujoco.MjData(m)
+        m = mujoco.MjModel.from_binary_path(str(src/'model.mjb'))
+        if a.visuals == 'baked':
+            from scripts.rerender_onboard_videos import load_model
+            m, _ = load_model(src.parent, 'baked')
+        d = mujoco.MjData(m)
         with np.load(src/'actions.npz') as z:T, Q = z['time'].copy(), z['qpos'].copy()
         pr = PastRobot(ep, m); times = wanted_times(pr)
         rgb, depth, mask, Tbo, tt = [], [], [], [], []

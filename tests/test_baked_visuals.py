@@ -136,3 +136,18 @@ def test_material_limit_is_respected(tmp_path, monkeypatch):
     with pytest.warns(RuntimeWarning, match='skipped'):
         _, model, report = _build(tmp_path, monkeypatch)
     assert report['applied_by_kind'] == {'mesh': 0, 'box': 3} and report['skipped_material_limit'] == 1
+
+
+def test_missing_bakes_are_baked_on_demand(tmp_path, monkeypatch):
+    calls = []
+    from cross_episode_sim.visuals import bake_jobs
+
+    def fake_bake(scene, model, cache, jobs):
+        calls.append(len(jobs)); _fill_cache(model, cache); return dict(baked_now=len(jobs))
+    monkeypatch.setattr(bake_jobs, 'bake_missing', fake_bake)
+    _, model, report = _build(tmp_path, monkeypatch)
+    assert calls == [4] and report['applied'] == 4 and report['missing'] == 0
+    monkeypatch.setenv('CES_BAKE_MISSING', '0')
+    spec = _spec(); m = spec.compile()
+    (tmp_path/'other').mkdir()
+    assert baked.apply_baked_visuals(spec, m, tmp_path/'other')['missing'] == 4 and calls == [4]

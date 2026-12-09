@@ -24,6 +24,11 @@ recreates the memory/visual_tour_root links and checks that every file the memor
 lists name is there. It never downloads the fine-tuning episode shards.
 --revision selects the dataset revision (default main) for everything.
 
+Baked visuals (2026-12-09): eval/baked_visuals.tar.zst (the Blender-bake cache for every v4 scene, ~130 MB) is
+unpacked into <root>/baked_visuals, and <repo>/data/baked_visuals is linked to it when that path is free, so the
+scene loader finds it by default (cross_episode_sim/visuals/baked.py; CES_BAKED_DIR overrides, CES_VISUALS=plain
+turns the look off). --no-baked-visuals skips it.
+
 Disk: ~110 GB of downloads (deleted after unpacking with --delete-shards) plus
 ~120-150 GB unpacked. Needs `zstd` and `tar` on PATH.
 """
@@ -55,7 +60,8 @@ def run(command):
 
 def download(root, splits, revision='main'):
     from huggingface_hub import snapshot_download
-    patterns = ['eval/eval_scene_assets.tar.zst', 'episode_index.json', 'dataset_config.json', 'all_open_fixed_v4.yaml']
+    patterns = ['eval/eval_scene_assets.tar.zst', 'eval/baked_visuals.tar.zst', 'episode_index.json',
+                'dataset_config.json', 'all_open_fixed_v4.yaml']
     for split in splits:
         patterns += [f'{split}/manifest.json', f'{split}/objects.json', f'{split}/batches/*/batch_configs.json',
                      f'episodes/{split}/*.tar.zst']
@@ -161,6 +167,28 @@ def unpack(root, splits, delete_shards):
         run(['bash', '-c', f"zstd -dcf '{assets}' | tar -xf - -C '{root}'"])
 
 
+def unpack_baked_visuals(root):
+    """<root>/baked_visuals from eval/baked_visuals.tar.zst; link <repo>/data/baked_visuals to it when free."""
+    archive = root / 'eval' / 'baked_visuals.tar.zst'; target = root / 'baked_visuals'
+    if not archive.exists():
+        print('no eval/baked_visuals.tar.zst: scenes render plain', flush=True); return
+    done = archive.with_suffix('.unpacked')
+    if not done.exists() or done.read_text().strip() != str(archive.stat().st_size):
+        target.mkdir(exist_ok=True)
+        run(['bash', '-c', f"zstd -dcf '{archive}' | tar -xf - -C '{target}'"])
+        done.write_text(f'{archive.stat().st_size}\n')
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from cross_episode_sim.visuals.baked import cache_dir
+    default = cache_dir()
+    if os.environ.get('CES_BAKED_DIR'):
+        print(f'baked visuals in {target}; CES_BAKED_DIR={default} is set, so that one is used', flush=True)
+    elif not default.exists() and not default.is_symlink():
+        default.parent.mkdir(parents=True, exist_ok=True); default.symlink_to(target.resolve())
+        print(f'baked visuals: {default} -> {target}', flush=True)
+    elif default.resolve() != target.resolve():
+        print(f'baked visuals in {target}; {default} already exists and is used (set CES_BAKED_DIR to choose)', flush=True)
+
+
 def episodes(root, splits):
     for split in splits:
         manifest = json.loads((root / split / 'manifest.json').read_text())
@@ -212,6 +240,7 @@ def main():
     p.add_argument('--memory', action='store_true', help='also download and unpack the memory (memory/ and the history logs)')
     p.add_argument('--memory-only', action='store_true', help='only the memory steps (the test splits are already prepared)')
     p.add_argument('--revision', default='main', help='Hugging Face dataset revision (branch, tag or commit; default main)')
+    p.add_argument('--no-baked-visuals', action='store_true', help='do not install the Blender-bake cache')
     a = p.parse_args()
     if not shutil.which('zstd'):sys.exit('zstd is required (e.g. conda install zstd, or apt install zstd)')
     root = a.root.resolve();root.mkdir(parents=True, exist_ok=True)
@@ -220,6 +249,7 @@ def main():
         if not a.skip_download:download(root, splits, a.revision)
         unpack(root, splits, a.delete_shards)
         relocate(root, splits)
+        if not a.no_baked_visuals:unpack_baked_visuals(root)
         if a.check_sample:check(root, splits, a.check_sample)
     if a.memory or a.memory_only:
         if not a.skip_download:download_memory(root, a.revision)
