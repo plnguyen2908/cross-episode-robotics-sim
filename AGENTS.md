@@ -71,6 +71,12 @@ navigation RGB and depth on top; wrist RGB and depth below (fixed 0–8 m visual
 Keep raw metric depth separate from its color visualization. Never substitute
 fixed room cameras for these panels. Preserve camera-mast collisions.
 
+### Onboard streams instead of composite videos — user decision, December 9, 2026
+
+Saved v4 episodes store the onboard cameras as separate time-aligned files (nav/wrist RGB at 25 fps, lossless
+metric nav/wrist depth at 5 fps) instead of `composite.mp4`/`head_camera.mp4`, and no `model.mjb`: episodes
+load from `scene.xml` + `task_manifest.json` (docs/onboard_streams.md). The 2×2 panel is assembled on demand.
+
 ## Randomized composite generation — October 21, 2026
 
 The default variation script must use the randomized pipeline, not the fixed

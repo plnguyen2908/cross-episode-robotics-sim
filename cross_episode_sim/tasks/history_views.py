@@ -58,13 +58,7 @@ def render_history_views(controller, *, record_raw=False):
                                             getattr(controller,'render_scene_option',None))
     controller.latest_navigation_depth_m=observations['navigation_depth_m']
     controller.latest_wrist_depth_m=observations['wrist_depth_m']
-    frames=[]
     raw=[observations['navigation_rgb'],observations['wrist_rgb']]
-    panels=[raw[0],depth_rgb(observations['navigation_depth_m']),raw[1],depth_rgb(observations['wrist_depth_m'])]
-    for name,pixels in zip(('Navigation RGB','Navigation depth | 0-8 m | dark=near','Wrist RGB','Wrist depth | 0-8 m | dark=near'),panels):
-        frame=Image.fromarray(pixels)
-        draw=ImageDraw.Draw(frame);draw.rectangle((0,0,frame.width,22),fill='black');draw.text((8,5),name,fill='white')
-        frames.append(np.asarray(frame))
     if record_raw:
         # Preserve the existing two-RGB callback contract for consumers.
         controller.record_camera_frames(raw)
@@ -72,5 +66,18 @@ def render_history_views(controller, *, record_raw=False):
             controller.record_navigation_depth(observations['navigation_depth_m'],observations['simulation_time'])
         if hasattr(controller,'record_wrist_depth'):
             controller.record_wrist_depth(observations['wrist_depth_m'],observations['simulation_time'])
+    return compose_panels(observations['navigation_rgb'],observations['navigation_depth_m'],
+                          observations['wrist_rgb'],observations['wrist_depth_m'])
+
+
+def compose_panels(navigation_rgb,navigation_depth_m,wrist_rgb,wrist_depth_m):
+    """The 2x2 demo panel: navigation RGB/depth above wrist RGB/depth (depth shown 0-8 m, dark = near)."""
+    from cross_episode_sim.robot.observations import depth_rgb
+    frames=[]
+    panels=[navigation_rgb,depth_rgb(navigation_depth_m),wrist_rgb,depth_rgb(wrist_depth_m)]
+    for name,pixels in zip(('Navigation RGB','Navigation depth | 0-8 m | dark=near','Wrist RGB','Wrist depth | 0-8 m | dark=near'),panels):
+        frame=Image.fromarray(pixels)
+        draw=ImageDraw.Draw(frame);draw.rectangle((0,0,frame.width,22),fill='black');draw.text((8,5),name,fill='white')
+        frames.append(np.asarray(frame))
     return np.concatenate([np.concatenate(frames[:2],axis=1),
                            np.concatenate(frames[2:],axis=1)],axis=0)

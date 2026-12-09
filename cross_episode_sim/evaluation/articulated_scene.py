@@ -210,8 +210,29 @@ def copy_saved_physics(old, new):
     return maps
 
 
+def use_saved_mjb(source):
+    """model.mjb is optional: by default (CES_SCENE_SOURCE=auto) it is used when present. CES_SCENE_SOURCE=scene
+    rebuilds the recorded layout from scene.xml + task_manifest.json (visuals/saved.py) and applies the datagen
+    controller settings (controller/runtime_settings.py); checked identical on all 350 v4 test/dev episodes."""
+    import os
+    mode = os.environ.get('CES_SCENE_SOURCE', 'auto')
+    return mode != 'scene' and (mode == 'mjb' or (Path(source)/'action_recording/model.mjb').exists())
+
+
 def _saved(source):
-    model = mujoco.MjModel.from_binary_path(str(source/'action_recording/model.mjb'))
+    """The episode in its recorded layout, at its saved initial state."""
+    if use_saved_mjb(source):
+        model = mujoco.MjModel.from_binary_path(str(source/'action_recording/model.mjb'))
+    else:
+        import os
+        from cross_episode_sim.visuals.saved import saved_layout_model
+        before = os.environ.get('CES_VISUALS')
+        os.environ['CES_VISUALS'] = 'plain'    # only its parameters and state are used
+        try:
+            model, _ = saved_layout_model(source)
+        finally:
+            if before is None: os.environ.pop('CES_VISUALS')
+            else: os.environ['CES_VISUALS'] = before
     data = mujoco.MjData(model)
     with np.load(source/'action_recording/initial_state.npz') as saved:
         mujoco.mj_setState(model, data, saved['state'], int(saved['state_type']))

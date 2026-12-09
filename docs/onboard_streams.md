@@ -1,0 +1,39 @@
+# Episode recordings without model.mjb (December 9, 2026)
+
+User decision: an episode is its scene description plus what the robot recorded. Saved v4 episodes keep
+
+- `scene.xml`, `task_manifest.json` (and the shared assets): the house, furniture, objects and every joint;
+- `action_recording/actions.npz` (time, joints, commands every 2 ms) and `initial_state.npz`;
+- the onboard camera streams, one file per stream, rendered from the recorded states with baked visuals
+  (`scripts/rerender_onboard_videos.py`):
+
+| file | content |
+|---|---|
+| `nav_rgb.mp4` | navigation (base mast) camera RGB, 640x480, 25 fps, H.264; frame i at t = i/25 s of `actions.npz` |
+| `wrist_rgb.mp4` | wrist camera RGB, same timing |
+| `nav_depth.mkv` | navigation metric depth, 640x480, **5 fps**, lossless FFV1 gray16, uint16 millimetres (0 = no return); depth frame j = RGB frame 5j |
+| `wrist_depth.mkv` | wrist metric depth, same format |
+| `onboard_streams.json` | frame counts (verified), timing, cameras, formats |
+
+`composite.mp4` (2x2 grid), `head_camera.mp4` (wrist RGB) and `action_recording/model.mjb` (compiled scene,
+~550 MB) were deleted after each episode's streams were written and their frame counts verified. The 2x2
+panel is assembled on demand from the four files (`tasks/history_views.compose_panels`; the agent-policy
+history tool `agent_policy/history.stream_panel` serves it). Read depth with
+`scripts/rerender_onboard_videos.read_depth`.
+
+## Loading without model.mjb
+
+- **Recorded layout** (replay, re-render): `visuals/saved.saved_layout_model` compiles `scene.xml` keeping the
+  joints the v4 datagen kept: the manifest's bound objects, `dynamic_fixtures` and room doors (checked: exactly
+  the joints of `model.mjb` in all 850 episodes), so `actions.npz` and `initial_state.npz` index it directly.
+  Rendered frames matched `model.mjb` renders on 50 episodes (depth identical, RGB within 1/255).
+- **Evaluation** (`evaluation/articulated_scene.load_saved_scene`): the recorded layout at its initial state,
+  then rebuilt with all fixture joints as before. The run-time robot settings the datagen controller applied
+  (base servo gains x2, soft finger pads, 10 N grip range, noslip 5, headlight 0.5) come from
+  `controller/runtime_settings.V4`. Checked on all 350 test/dev episodes: identical model and state, 500
+  physics steps bit-identical to loading `model.mjb`.
+- `model.mjb` is still used where present; `CES_SCENE_SOURCE=scene` ignores it, `=mjb` requires it.
+
+Checkouts older than this change need `model.mjb` and cannot load the v4 episodes any more.
+Datagen (`env/household.py`) still writes `composite.mp4`, `head_camera.mp4` and `model.mjb`; convert new
+batches with the re-render script (`--in-place --delete-old`) until datagen writes the streams directly.

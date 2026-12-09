@@ -1,9 +1,10 @@
-"""Saved episodes with baked visuals, as drop-in replacements for action_recording/model.mjb.
+"""Saved episodes rebuilt in their recorded layout, without action_recording/model.mjb.
 
 ``saved_layout_model(source)`` recompiles the episode's own scene.xml with the house compiler (baked visuals
 applied, visuals/baked.py), keeps exactly the joints, actuators and element order of the saved model (fixture
 joints the saved model froze are frozen again; no stove knobs are removed), and copies every saved physical
-parameter and global visual setting by name. Recorded qpos/ctrl/initial_state.npz therefore index it exactly as
+parameter and global visual setting by name when model.mjb is given (otherwise the datagen controller
+settings are applied). Recorded qpos/ctrl/initial_state.npz therefore index it exactly as
 they index the saved model, so offline renderers (video re-render, wrist and navigation memory) can switch to it
 without other changes. The dataset folder is only read.
 """
@@ -14,38 +15,53 @@ import mujoco
 import numpy as np
 
 
+def saved_joint_bodies(manifest):
+    """Bodies whose joints the v4 datagen kept (the recorded layout): bound task objects, dynamic fixtures and
+    room doors. Checked 2026-12-09 on all 850 v4 episodes: exactly the joint bodies of their model.mjb."""
+    return {b['body'] for b in manifest['bindings']} | set(manifest.get('dynamic_fixtures', []))
+
+
 def saved_layout_model(source, old=None):
-    """Return (model, report) for a saved episode folder; raises if the layout differs from the saved model."""
+    """Return (model, report) for a saved episode folder from scene.xml + task_manifest.json alone.
+
+    If ``old`` (the saved model.mjb, optional) is given, the layout is checked against it and its physical
+    parameters are copied; otherwise the datagen controller settings are applied (controller/runtime_settings).
+    """
     from cross_episode_sim.controller.house_scene import make_house
-    from cross_episode_sim.evaluation.articulated_scene import copy_saved_physics
     from cross_episode_sim.visuals.baked import sync_baked_colors
     source = Path(source)
-    if old is None:
-        old = mujoco.MjModel.from_binary_path(str(source/'action_recording/model.mjb'))
-    present = {old.joint(j).name for j in range(old.njnt)}
     manifest = json.loads((source/'task_manifest.json').read_text())
-    free = [old.body(int(old.jnt_bodyid[j])).name for j in range(old.njnt)
-            if old.jnt_type[j] == mujoco.mjtJoint.mjJNT_FREE and not old.joint(j).name.startswith('robot')]
+    keep = saved_joint_bodies(manifest)
+    free = [b['body'] for b in manifest['bindings']]
     dynamic = list(dict.fromkeys(free + list(manifest.get('dynamic_fixtures', []))))
 
     def freeze_like_saved(spec):
-        """Delete authored fixture joints the saved model did not have (datagen froze them)."""
+        """Delete the fixture joints datagen froze (all but the task's dynamic fixtures and room doors)."""
         for body in spec.bodies:
+            if body.name in keep or body.name.startswith('room_door_'):
+                continue
             for joint in list(body.joints):
-                if joint.name and joint.name not in present and joint.type != mujoco.mjtJoint.mjJNT_FREE:
+                if joint.type != mujoco.mjtJoint.mjJNT_FREE:
                     spec.delete(joint)
     spawn = manifest['robot_spawn']
+    robot = manifest.get('robot', 'franka_tidybot')
     model, _, info = make_house(source/'scene.xml', dynamic, spawn[:2], spawn[2] if len(spawn) > 2 else 0.,
-                                manifest.get('robot', 'franka_tidybot'), spec_edit=freeze_like_saved)
-    names = lambda m, n, get: [get(i).name for i in range(n)]
-    for what, a, b in (('joints', names(old, old.njnt, old.joint), names(model, model.njnt, model.joint)),
-                       ('actuators', names(old, old.nu, old.actuator), names(model, model.nu, model.actuator))):
-        if a != b:
-            raise RuntimeError(f'{source.name}: rebuilt {what} differ from the saved model')
-    if (old.nq, old.nv, old.na, old.nmocap, old.neq) != (model.nq, model.nv, model.na, model.nmocap, model.neq):
-        raise RuntimeError(f'{source.name}: rebuilt state sizes differ from the saved model')
-    if not np.array_equal(old.jnt_qposadr, model.jnt_qposadr) or not np.array_equal(old.jnt_dofadr, model.jnt_dofadr):
-        raise RuntimeError(f'{source.name}: rebuilt joint addresses differ from the saved model')
-    copy_saved_physics(old, model)
+                                robot, spec_edit=freeze_like_saved)
+    if old is not None:
+        from cross_episode_sim.evaluation.articulated_scene import copy_saved_physics
+        names = lambda m, n, get: [get(i).name for i in range(n)]
+        for what, a, b in (('joints', names(old, old.njnt, old.joint), names(model, model.njnt, model.joint)),
+                           ('actuators', names(old, old.nu, old.actuator), names(model, model.nu, model.actuator))):
+            if a != b:
+                raise RuntimeError(f'{source.name}: rebuilt {what} differ from the saved model')
+        if (old.nq, old.nv, old.na, old.nmocap, old.neq) != (model.nq, model.nv, model.na, model.nmocap, model.neq):
+            raise RuntimeError(f'{source.name}: rebuilt state sizes differ from the saved model')
+        if not np.array_equal(old.jnt_qposadr, model.jnt_qposadr) or not np.array_equal(old.jnt_dofadr, model.jnt_dofadr):
+            raise RuntimeError(f'{source.name}: rebuilt joint addresses differ from the saved model')
+        copy_saved_physics(old, model)
+        settings = 'copied from model.mjb'
+    else:
+        from cross_episode_sim.controller.runtime_settings import apply_controller_settings, V4
+        settings = apply_controller_settings(model, robot, V4)
     sync_baked_colors(model)
-    return model, dict(baked_visuals=info.get('baked_visuals'))
+    return model, dict(baked_visuals=info.get('baked_visuals'), controller_settings=settings)

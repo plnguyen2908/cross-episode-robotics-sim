@@ -17,7 +17,7 @@ def catalog(root):
             if not source.is_relative_to(root):raise ValueError('History source outside allowed training root')
             if not json.loads((source/'physics_result.json').read_text()).get('physics_success'):
                 raise ValueError('Unsuccessful episode in historical manifest')
-            video=source/'composite.mp4'
+            video=episode_video(source)
             result.append({'video_id':f'h{len(result):05d}','task':ep['task'],
                 'instruction':(source/'instruction.txt').read_text().strip(),
                 'path':str(video),'source':str(source),'sha256':file_hash(video),'seconds':probe(video)})
@@ -30,14 +30,34 @@ def catalog(root):
             source=Path(ep['source']).resolve()
             # Export metadata identifies the allowed pool. Never traverse test directories.
             if any(x.startswith('test') for x in source.parts):raise ValueError('Test episode in history metadata')
-            video=source/'composite.mp4'
-            if not video.is_file():raise FileNotFoundError(video)
+            video=episode_video(source)
             result.append({'video_id':f'h{len(result):05d}','task':info['task'],
                 'instruction':(source/'instruction.txt').read_text().strip(),
                 'path':str(video),'source':str(source),'sha256':file_hash(video),
                 'seconds':probe(video)})
     if not result:raise ValueError('No fine-tuning videos found under '+str(root))
     return result
+
+
+def episode_video(source):
+    """composite.mp4 (older episodes) or nav_rgb.mp4 of the onboard streams (onboard_streams.json, 2026-12-09)."""
+    for name in ('composite.mp4','nav_rgb.mp4'):
+        if (Path(source)/name).is_file():return Path(source)/name
+    raise FileNotFoundError(Path(source)/'nav_rgb.mp4')
+
+
+def stream_panel(source,t):
+    """The same 2x2 panel composite.mp4 showed, assembled from the onboard streams at time t (seconds)."""
+    import numpy as np
+    from cross_episode_sim.tasks.history_views import compose_panels
+    def grab(name,depth):
+        fmt=['-f','rawvideo','-pix_fmt','gray16le' if depth else 'rgb24']
+        raw=subprocess.run(['ffmpeg','-v','error','-ss',f'{t:.4f}','-i',str(Path(source)/name),'-frames:v','1',*fmt,'-'],
+                           check=True,capture_output=True).stdout
+        if depth:
+            mm=np.frombuffer(raw,'<u2').reshape(480,640).astype(np.float32);mm[mm==0]=np.nan;return mm/1000
+        return np.frombuffer(raw,np.uint8).reshape(480,640,3)
+    return compose_panels(grab('nav_rgb.mp4',False),grab('nav_depth.mkv',True),grab('wrist_rgb.mp4',False),grab('wrist_depth.mkv',True))
 
 
 def file_hash(path):
@@ -63,8 +83,12 @@ def frames(items,video_id,times,output):
     for i,t in enumerate(times):
         if not 0<=t<item['seconds']:raise ValueError('Timestamp outside video duration')
         dest=Path(output)/f'{video_id}_{i}_{t:.3f}.png'
-        subprocess.run(['ffmpeg','-v','error','-y','-ss',str(t),'-i',item['path'],
-                        '-frames:v','1',str(dest)],check=True,capture_output=True)
+        if Path(item['path']).name=='nav_rgb.mp4':
+            from PIL import Image
+            Image.fromarray(stream_panel(Path(item['path']).parent,t)).save(dest)
+        else:
+            subprocess.run(['ffmpeg','-v','error','-y','-ss',str(t),'-i',item['path'],
+                            '-frames:v','1',str(dest)],check=True,capture_output=True)
         if not dest.exists():raise ValueError('Video produced no frame')
         paths.append(dest)
     return paths
