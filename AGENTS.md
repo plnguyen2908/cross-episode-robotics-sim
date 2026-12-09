@@ -225,3 +225,15 @@ state by name, and refuses any start-pose change above 0.1 mm. Agent-policy,
 Astra and closed-model evaluations and replay scoring load scenes this way.
 Scoring accepts any eligible closed cabinet or drawer. Never change the saved
 dataset files; a new datagen batch with all joints is a new distribution.
+
+## Blender-baked visuals — user decision, December 9, 2026
+
+The shared scene builder (`controller/house_scene.make_house`, hence datagen and
+`load_saved_scene`) applies Blender-baked visuals by default
+([docs](docs/baked_visuals.md)): smoothed, occlusion-baked mesh copies and
+occlusion overlays on boxes, from a content-addressed cache
+(`CES_BAKED_DIR`, `scripts/bake_visuals.py`). They are visual only: never edit
+original geoms beyond hiding meshes in group 3, keep added geoms massless and
+non-colliding, and confirm `scripts/check_baked_visuals.py` reports identical
+physics after changing them. `CES_VISUALS=plain` restores the old look. Saved v4
+videos were rendered without bakes; re-rendering them needs explicit approval.

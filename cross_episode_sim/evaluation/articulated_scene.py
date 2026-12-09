@@ -25,6 +25,8 @@ from pathlib import Path
 import mujoco
 import numpy as np
 
+from cross_episode_sim.visuals.baked import is_copy
+
 _JOINT_SIZES = {mujoco.mjtJoint.mjJNT_FREE: (7, 6), mujoco.mjtJoint.mjJNT_BALL: (4, 3),
                 mujoco.mjtJoint.mjJNT_SLIDE: (1, 1), mujoco.mjtJoint.mjJNT_HINGE: (1, 1)}
 
@@ -104,8 +106,11 @@ def _element_maps(old, new):
         maps[kind] = {i: target[getter_old(i).name] for i in range(count_old)
                       if getter_old(i).name in target}
     def geom_keys(model):
+        # baked-visual copies (visuals/baked.py) are not saved elements: they depend on the bake cache
         seen, keys = {}, {}
         for g in range(model.ngeom):
+            if is_copy(model.geom(g).name):
+                continue
             body = model.body(int(model.geom_bodyid[g])).name
             k = seen.get(body, 0); seen[body] = k+1
             keys[(body, k)] = g
@@ -195,7 +200,8 @@ def copy_saved_physics(old, new):
                 mismatch.append(name)
     removed = _removed_bodies(old, new)
     allowed = dict(body=len(removed), actuator=0,
-                   geom=sum(1 for g in range(old.ngeom) if old.body(int(old.geom_bodyid[g])).name in removed),
+                   geom=sum(1 for g in range(old.ngeom) if old.body(int(old.geom_bodyid[g])).name in removed
+                            or is_copy(old.geom(g).name)),
                    jnt=sum(1 for j in range(old.njnt) if old.body(int(old.jnt_bodyid[j])).name in removed))
     unmapped = {k: getattr(old, n) - len(maps[k]) - allowed[k] for k, n in (('body', 'nbody'), ('geom', 'ngeom'), ('jnt', 'njnt'),
                                                              ('actuator', 'nu'))}
@@ -252,6 +258,8 @@ def load_saved_scene(source, tolerance=1e-4):
     model, data, report = _load_saved_scene(source, tolerance)
     task = json.loads((source/'config.json').read_text()).get('task') if (source/'config.json').exists() else None
     report['painted_knobs'] = paint_kept_knobs(model) if task in PAINTED_TASKS else []
+    from cross_episode_sim.visuals.baked import sync_baked_colors
+    sync_baked_colors(model)
     # per-task grip force: the controllers apply it after the shared actuator config
     import os
     if task:os.environ['EVAL_SCENE_TASK'] = task

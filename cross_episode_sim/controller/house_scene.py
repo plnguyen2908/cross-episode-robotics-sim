@@ -87,6 +87,15 @@ def _make_house(scene_xml, dynamic_objects, robot_xy, robot_yaw=0., robot='rby1m
     embodiment = embodiment_for(robot)
     embodiment.add_to_scene(spec)
     model = spec.compile()
+    # Blender-baked look (visuals/baked.py): visual-only geoms from the bake cache, physics unchanged.
+    from cross_episode_sim.visuals.baked import apply_baked_visuals
+    baked_visuals = apply_baked_visuals(spec, model)
+    if baked_visuals.get('applied'):
+        plain = model
+        model = spec.compile()
+        # the compiler derives these from every geom, visual ones included: keep the plain scene's values
+        model.dof_length[:] = plain.dof_length
+        model.stat.meansize = plain.stat.meansize
     data = mujoco.MjData(model)
     embodiment.validate_model(model)
     embodiment.initialize(model, data, (*robot_xy, robot_yaw))
@@ -102,4 +111,5 @@ def _make_house(scene_xml, dynamic_objects, robot_xy, robot_yaw=0., robot='rby1m
                          'room_doors': room_doors,
                          'cabinet_clearance': cabinet_clearance,
                          'floor_geometry': 'native, unchanged',
+                         'baked_visuals': baked_visuals,
                          'dynamic_objects': list(dynamic_objects)}
