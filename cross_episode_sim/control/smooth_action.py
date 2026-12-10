@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 import numpy as np
 from cross_episode_sim.control.smooth_waypoints import bounded_joint_durations
+from cross_episode_sim.control.carry_limits import limit_loaded_arm, CARRY_NAVIGATION_LIMITS
 
 
 def composite_motion_settings(settings=None):
@@ -121,6 +122,7 @@ def joint_commands(c, path, dt, *, contact=False, start=None):
         # Every retained command must receive at least one physics tick.
         durations=np.maximum(np.diff(clock)*total,c.model.opt.timestep)
         durations=bounded_joint_durations(start,samples,durations,limits)
+        durations=limit_loaded_arm(c,start,samples,durations)
         c.record(smooth_action=dict(kind=kind,profile='fast',original_samples=len(path),
                  samples=len(samples),original_duration_s=float(times.sum()),
                  duration_s=float(durations.sum()),movement_time_scale=compression,
@@ -137,6 +139,7 @@ def joint_commands(c, path, dt, *, contact=False, start=None):
     samples=np.asarray(samples)
     # Local retiming includes rest boundaries, discrete acceleration and timestep rounding.
     durations=bounded_joint_durations(start,samples,np.asarray(durations),limits)
+    durations=limit_loaded_arm(c,start,samples,durations)
     event=dict(kind=kind,original_samples=len(path),samples=len(samples),
                profile=getattr(c.args, 'smooth_action_profile', 'fast'),
                original_duration_s=float(times.sum()),duration_s=float(durations.sum()),
@@ -171,12 +174,14 @@ def navigation_segments(c, segments):
     # their bends a second time and invalidate the forward-tracking limits.
     scale=1. if fast(c) else factor(c,'navigation')
     result=[TimedSegment(s,s.duration/(1. if s.kind=='reverse' else scale)) for s in segments]
-    if fast(c) and getattr(c, '_atomic_motion_start', None) is not None:
+    if (fast(c) and getattr(c, '_atomic_motion_start', None) is not None) or getattr(c, 'holding_loaf', False):
         from .trajectory_budget import remaining_seconds, route_durations, NAVIGATION_LIMITS, FIXTURE_NAVIGATION_LIMITS
         budget = remaining_seconds(c, reserve=max(1., .3*len(segments)))
         limits = (FIXTURE_NAVIGATION_LIMITS
                   if getattr(c, '_public_door_reposition', None) is not None
                   else NAVIGATION_LIMITS)
+        if getattr(c, 'holding_loaf', False):
+            limits={k:min(v,CARRY_NAVIGATION_LIMITS[k]) for k,v in limits.items()}
         durations, floors = route_durations(segments, budget, limits=limits)
         result = [TimedSegment(s,float(t)) for s,t in zip(segments,durations)]
         c.record(trajectory_budget=dict(kind='navigation', remaining_seconds=budget,

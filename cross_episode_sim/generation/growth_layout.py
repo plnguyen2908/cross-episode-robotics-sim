@@ -50,7 +50,7 @@ def grow(mask, weights, rng):
 
 
 def sample_growth_layout(seed,kitchen_bounds,room_count=6,min_room_side=5.,loop_probability=.7, *, room_area=25.):
-    if not 5<=room_count<=10:raise ValueError('Growth previews support 5–10 rooms')
+    if not 3<=room_count<=10:raise ValueError('Growth houses support 3–10 rooms')
     rng=np.random.default_rng(seed);x0,y0,x1,y1=map(float,kitchen_bounds)
     dx=(x1-x0)/6;dy=(y1-y0)/5
     bedrooms=1 if room_count<=6 else 2;public=room_count-1-bedrooms

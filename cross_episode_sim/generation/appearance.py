@@ -14,6 +14,10 @@ PRESETS = {
 def apply_appearance(scene, settings, bindings):
     if not settings:return {}
     settings=deepcopy(settings)
+    finish=settings.pop('surface_finish',None)
+    finishes={'matte':(.05,.05),'satin':(.25,.3),'gloss':(.7,.7)}
+    if finish is not None and finish not in finishes:
+        raise ValueError('Unknown surface finish: '+str(finish))
     preset=settings.pop('preset',None)
     if preset is not None:
         if preset not in PRESETS:raise ValueError('Unknown appearance preset: '+str(preset))
@@ -41,8 +45,10 @@ def apply_appearance(scene, settings, bindings):
             elif key=='furniture_rgb':
                 nodes=[b for b in root.findall('.//worldbody/body') if b.get('name','').startswith(('furn_','sofa_','armchair_','dining_table_','chair_'))]
             else:
-                # Protect task-defining colors, including color sorting objects.
-                nodes=[root.find(".//body[@name='%s']" % b['body']) for b in bindings if b.get('task_object') and b.get('category')!='basket' and 'color' not in b]
+                # Protect task-defining colors, including color sorting objects,
+                # and the textured wrappers of the realistic chocolate bars.
+                nodes=[root.find(".//body[@name='%s']" % b['body']) for b in bindings if b.get('task_object') and b.get('category')!='basket' and 'color' not in b
+                       and not str(b.get('asset','')).startswith('robocasa/objaverse/bar/')]
             for node in nodes:
                 if node is None:continue
                 for geom in node.iter('geom'):
@@ -64,5 +70,19 @@ def apply_appearance(scene, settings, bindings):
             raise ValueError('No eligible geometry for appearance control '+key)
         changed[key]=dict(rgb=rgb.tolist(),geoms=names)
     if preset:changed['preset']=preset
+    if finish:
+        shininess,specular=finishes[finish]
+        names=[]
+        # Material-only changes preserve physical meshes, mass and contact settings.
+        for geom in root.findall('.//worldbody//geom'):
+            rgba=np.fromstring(geom.get('rgba','1 1 1 1'),sep=' ')
+            if geom.get('group')=='0' or len(rgba)==4 and rgba[3]==0:
+                continue
+            original=assets.find("material[@name='%s']" % geom.get('material',''))
+            mat=deepcopy(original) if original is not None else ET.Element('material')
+            name='finish_'+str(len(assets))
+            mat.set('name',name);mat.set('shininess',str(shininess));mat.set('specular',str(specular))
+            assets.append(mat);geom.set('material',name);names.append(geom.get('name',''))
+        changed['surface_finish']=dict(name=finish,geoms=names)
     tree.write(scene)
     return changed

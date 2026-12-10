@@ -1,0 +1,33 @@
+name: all_open_fixed_v3
+task_revision: dining_transfers_v2
+status: implemented_not_yet_physically_qualified
+house_geometry:
+  scope: one_accepted_house_per_room_count_shared_across_tasks
+  same_map_test: reuse_fine_tuning_house_and_furniture_poses
+  new_map_test: separate_6_and_7_room_houses
+  room_doors: all_open
+  resample_after_acceptance: false
+  allow_task_specific_appliance_setup: true
+scene_variations: [qualified_object_instances, object_colors, theme, material_finish, robot_start_pose]
+coverage:
+  minimum_distinct_scenes_per_task_per_house: max(5, room_count)
+  minimum_successful_episodes_per_start_room_per_task_per_house: 1
+  pending_or_failed_episodes_count: false
+splits:
+  fine_tuning:
+    room_counts: [2, 3, 4, 5]
+    successful_seconds_per_task: 18000
+    demonstration_order: varied
+    demonstration_detour: alternate_open_path_when_available
+  test_same_map:
+    room_counts: [2, 3, 4, 5]
+    successful_seconds_per_task: 3600
+    model_selects_order_and_route: true
+  test_new_map:
+    room_counts: [6, 7]
+    successful_seconds_per_task: 3600
+    dining: farthest_by_traversable_floor_path
+    model_selects_order_and_route: true
+task_changes:
+  unpack_and_sort_groceries: dining_table_objects_to_kitchen_counter_baskets
+  warm_two_pots: heat_each_30_seconds_on_separate_burners_then_serve_on_dining_table

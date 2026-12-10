@@ -114,9 +114,42 @@ def plan_cross_room_route(scene_xml, reach_map, start, final, pose_clear,
                     return pose
         return None
 
+    def other_way_departure(path, failed):
+        """Retry a blocked first turn-in-place in the opposite direction.
+
+        The shortest first turn can sweep the mast or base into a fixture
+        front (stove/cabinet door) while the other direction is clear. The
+        executor takes each heading change the short way, so the reversed
+        turn is split into steps of at most 60 degrees, which it follows
+        exactly. Every pose is swept-checked as before; later headings shift
+        by the same full turn so continuity is preserved.
+        Default on; CES_ALT_TURN=0 disables (2026-11-17).
+        """
+        import os
+        if os.environ.get('CES_ALT_TURN', '1') == '0' or len(path) < 2:
+            return None
+        a, b = np.asarray(path[0], float), np.asarray(path[1], float)
+        if (np.linalg.norm(b[:2]-a[:2]) > 1e-6 or np.linalg.norm(failed[:2]-a[:2]) > 1e-6
+                or abs(b[2]-a[2]) < np.radians(90)):
+            return None
+        delta = b[2] - a[2]
+        alternative = delta - np.sign(delta) * 2 * np.pi
+        steps = int(np.ceil(abs(alternative) / np.radians(60)))
+        turn = [np.array([a[0], a[1], a[2] + alternative * i / steps]) for i in range(1, steps + 1)]
+        shift = alternative - delta
+        rest = [np.array([p[0], p[1], p[2] + shift]) for p in path[2:]]
+        candidate = [a.copy(), *turn, *rest]
+        if swept_failure(candidate) is None or (path_clear is not None and path_clear(candidate)):
+            return candidate
+        return None
+
     for attempt in range(8):
         waypoints = planner.motion_plan(np.array([final[0], final[1], 0.]), view)
         if waypoints is None:
+            import os, sys
+            if os.environ.get('CES_DEBUG_ESCAPE') == '1':  # diagnostics only
+                print(f'[route-debug] attempt {attempt} from {np.round(start,2).tolist()}: A* found no XY path',
+                      file=sys.stderr, flush=True)
             break
         path = poses_from_waypoints(waypoints)
         failed = swept_failure(path)
@@ -128,8 +161,26 @@ def plan_cross_room_route(scene_xml, reach_map, start, final, pose_clear,
                 map_replans=attempt,
                 route_method='clearance-weighted A* on robot physics reach map',
                 astar_waypoints=int(len(waypoints)))
-        planner.blacklist.append(
-            np.array([failed[0], failed[1], 0.], dtype=float))
+        reversed_turn = other_way_departure(path, failed)
+        if reversed_turn is not None:
+            return reversed_turn, dict(
+                map_replans=attempt,
+                route_method='clearance-weighted A* on robot physics reach map; first turn taken the other way',
+                departure_turn_reversed=True,
+                astar_waypoints=int(len(waypoints)))
+        import os, sys
+        if os.environ.get('CES_DEBUG_ESCAPE') == '1':  # diagnostics only
+            print(f'[route-debug] attempt {attempt} from {np.round(start,2).tolist()} to {np.round(final,2).tolist()}: '
+                  f'swept collision at {np.round(failed,3).tolist()}', file=sys.stderr, flush=True)
+        point = np.array([failed[0], failed[1], 0.], dtype=float)
+        # apply_black_list de-duplicates by grid cell, so re-blocking a cell that
+        # is already blocked leaves the A* map unchanged and every remaining
+        # replan would return this same path and the same collision. Stop now:
+        # identical outcome, without up to seven futile replans (2026-11-16).
+        cell = tuple(planner.discretize_location(point))
+        if any(tuple(planner.discretize_location(old)) == cell for old in planner.blacklist):
+            break
+        planner.blacklist.append(point)
         planner.apply_black_list()
     raise RuntimeError('A* found no full-body swept-clear route')
 
@@ -147,6 +198,8 @@ def plan_cross_room_escape(scene_xml, reach_map, start, final, pose_clear, on_fl
     sideways = np.array([-forward[1], forward[0]])
     directions = (-forward, forward, sideways, -sideways) if allow_lateral else (-forward, forward)
     checked = 0
+    import os, sys
+    debug = os.environ.get('CES_DEBUG_ESCAPE') == '1'  # diagnostics only; no behaviour change
     for distance in (.20, .35, .50, .65):
         for direction in directions:
             escaped = start.copy()
@@ -158,11 +211,23 @@ def plan_cross_room_escape(scene_xml, reach_map, start, final, pose_clear, on_fl
             if not all((np.linalg.norm(u * (escaped-start)[:2]) <= .30 or
                         on_floor(start + u * (escaped-start))) and
                        pose_clear(start + u * (escaped-start)) for u in samples):
+                if debug:
+                    bad = next(u for u in samples if not (
+                        (np.linalg.norm(u * (escaped-start)[:2]) <= .30 or on_floor(start + u * (escaped-start)))
+                        and pose_clear(start + u * (escaped-start))))
+                    pose = start + bad * (escaped-start)
+                    why = 'off reach map' if not (np.linalg.norm(bad*(escaped-start)[:2]) <= .30 or on_floor(pose)) else 'collision'
+                    print(f'[escape-debug] start={np.round(start,3).tolist()} dir={np.round(direction,2).tolist()} '
+                          f'd={distance} blocked at {bad*distance:.3f} m: {why}', file=sys.stderr, flush=True)
                 continue
             checked += 1
             try:
                 path, metrics = plan_cross_room_route(scene_xml, reach_map, escaped, final, pose_clear)
-            except RuntimeError:
+            except RuntimeError as exc:
+                if debug:
+                    print(f'[escape-debug] start={np.round(start,3).tolist()} dir={np.round(direction,2).tolist()} '
+                          f'd={distance} segment clear; route to {np.round(final,2).tolist()} failed: {exc}',
+                          file=sys.stderr, flush=True)
                 continue
             metrics.update(departure_escape_m=distance, departure_escape_candidates=checked,
                            route_method='checked local departure then cross-room A*',

@@ -37,11 +37,11 @@ def route_durations(segments, budget, *, limits=None):
                     np.sqrt(np.abs(acceleration[:,2]).max()/limits['yaw_acceleration']))
         # Geometry-derived limits, not a fixed compression ceiling. Long
         # trajectories can compress more while short motions stay unchanged.
-        floors[i] = min(s.duration, s.duration*ratio*1.05)
+        floors[i] = s.duration*ratio*1.05
     # Allocate only the slack above each physical floor. Scaling all original
     # durations and then clamping individually can overspend the requested
     # budget even when the sum of the physical floors fits it.
-    slack = durations-floors
+    slack = np.maximum(durations,floors)-floors
     fraction = np.clip((budget-floors.sum())/max(1e-9, slack.sum()), 0., 1.)
     chosen = floors+fraction*slack
     return chosen, floors

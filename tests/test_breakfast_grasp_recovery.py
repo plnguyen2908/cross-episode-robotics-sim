@@ -13,6 +13,36 @@ from cross_episode_sim.controller.manipulation import TableReorder
 
 
 class BreakfastGraspRecoveryTest(unittest.TestCase):
+    def test_low_dining_table_offers_centered_close_pot_release_dock(self):
+        c=BreakfastEpisode.__new__(BreakfastEpisode)
+        c.object_name='pot';c.object_info={'pot':{'category':'pot'}}
+        c.task_supports={'dining':'table'};c.model=c.data=None
+        c.room_id=lambda xy:'dining'
+        with patch('cross_episode_sim.tasks.breakfast.episode.support_bounds',
+                   return_value=(np.array([-1.,-.5,0.]),np.array([1.,.5,.824]))):
+            docks=list(c.docks_on_surface_side('dining',[.5,.3,.9],np.array([0.,1.])))
+            pickup=list(c.docks_on_surface_side('dining',[.5,.3,.9],np.array([0.,1.]),True))
+        np.testing.assert_allclose(docks[0],[.5,.83,-np.pi/2])
+        np.testing.assert_allclose(docks[1],[.5,.80,-np.pi/2])
+        np.testing.assert_allclose(docks[2],[.5,.76,-np.pi/2])
+        self.assertAlmostEqual(pickup[0][1],.88)
+
+    def test_placement_redock_preserves_original_pickup_heading(self):
+        c=BreakfastEpisode.__new__(BreakfastEpisode)
+        c.object_name='pot'
+        c.object_info={'pot':dict(role='pot_02',destination='dining',
+                                  destination_position=[0.,0.,.8])}
+        pose=np.array([0.,0.,.7])
+        c.base_pose=lambda:pose.copy()
+        c.prepare_carry_transition=lambda:None
+        c.navigate_to_site=lambda *args:None
+        observed=[]
+        c.prepare_destination=lambda:observed.append(c._placement_pick_yaw)
+        c.transport_payload()
+        pose[2]=2.4
+        c.transport_payload()
+        self.assertEqual(observed,[.7,.7])
+
     def test_above_rim_grasp_is_not_misclassified_as_side_grasp(self):
         from scipy.spatial.transform import Rotation
         c = BreakfastEpisode.__new__(BreakfastEpisode)
@@ -215,7 +245,7 @@ class BreakfastGraspRecoveryTest(unittest.TestCase):
         self.assertEqual(c.assertion, .15)
         c._accepted_route = path
         # Consuming the cache must preserve the reverse flag used by execution.
-        result = c.plan_route([.1, 0.], False)
+        result = c.plan_route([-.15, 0.], False)
         self.assertIs(result, path)
         self.assertFalse(hasattr(c, '_accepted_route'))
         self.assertEqual(c._pickup_pre_nav_undock, .15)

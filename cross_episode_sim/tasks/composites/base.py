@@ -15,6 +15,17 @@ class HouseholdCompositeTask:
         self.output = Path(output) if output is not None else None
         self.interface = interface
 
+    def container_sources(self):
+        """Roles that start inside a closed drawer/fridge under the v4 start rules."""
+        from cross_episode_sim.generation.composite_scenes import CONTAINER_KIND, start_locations, SPECIFICATIONS
+        params = deepcopy(self.params)
+        objects = SPECIFICATIONS[self.task_name](params)['objects']
+        return {r: s for r, s in start_locations(self.task_name, params, objects).items() if s in CONTAINER_KIND}
+
+    def planned(self, plan):
+        from .execution import with_container_access
+        return with_container_access(plan, self.container_sources())
+
     def execute(self):
         from .execution import execute_plan
         return execute_plan(self.interface, self.make_plan(), self.task_name)

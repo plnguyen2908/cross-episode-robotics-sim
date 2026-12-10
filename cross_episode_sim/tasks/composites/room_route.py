@@ -3,6 +3,8 @@ from .execution import fixture
 
 
 def route_plan(config, plan):
+    if config.get('training_route_rooms'):
+        plan = open_detour_plan(config, plan)
     if config['scene'].get('base_layout'):
         route=config.get('resolved_route')
         if route is None:
@@ -31,3 +33,31 @@ def route_plan(config, plan):
     # opposite closed leaf does not obstruct the next handle approach.
     sides = ('right', 'left') if config['task'] == 'clear_and_store' else ('left', 'right')
     return [step for side in sides for step in fixture('open_door', f'room_door_0_{side}')] + plan
+
+
+def open_detour_plan(config, plan):
+    """Reach intermediate semantic rooms using ordinary atomic navigation calls."""
+    from .execution import call
+    if config.get('dataset_split') != 'fine_tuning':
+        return plan
+    rooms = config['training_route_rooms']
+    current = config['initial_robot_room']
+    objects = dict(config['semantic_object_rooms'])
+    supports = config['semantic_support_rooms']
+    held = None
+    result = []
+    for step in plan:
+        args = step['arguments']
+        if step['skill'] == 'navigate':
+            goal = supports.get(args.get('destination')) if args.get('destination') else objects.get(
+                args['target'], supports.get(args['target']))
+            if {current, goal} == {'kitchen', 'dining'}:
+                sequence = rooms if current == 'kitchen' else list(reversed(rooms))
+                result.extend(call('navigate', target=room) for room in sequence[1:-1])
+            if goal is not None: current = goal
+        elif step['skill'] == 'pick': held = args['target']
+        elif step['skill'] == 'place':
+            if held is not None: objects[held] = supports.get(args['receptacle'], current)
+            held = None
+        result.append(step)
+    return result

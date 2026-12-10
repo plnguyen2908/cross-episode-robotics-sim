@@ -57,11 +57,11 @@ class CompositeController(ContainedPayloadMixin,BreakfastEpisode):
                 if item[3][2, 2] > -np.cos(np.radians(self.top_down_cone_degrees))]
         return top[:budget] + side[:budget]
 
-    def tuck_loaded_for_navigation(self):
+    def tuck_loaded_for_navigation(self, *, navigation_goal=None, face=0.):
         self._retained_carry_posture = False
         if getattr(self, 'retain_carry_posture_experiment', False):
             from cross_episode_sim.control.carry_posture import retain_if_route_clear
-            if retain_if_route_clear(self):
+            if retain_if_route_clear(self, navigation_goal=navigation_goal, face=face):
                 self._retained_carry_posture = True
                 return
         if (self.object_info[self.object_name].get('category') == 'basket'
@@ -232,7 +232,18 @@ class CompositeController(ContainedPayloadMixin,BreakfastEpisode):
             # preflight and measured support/stability after release.
             self.placement_release_clearance=.015
         if room not in getattr(self, '_surface_specs', {}):
-            return super().prepare_destination()
+            # Composite dining goals accept any clear supported table region.
+            # The allocator's slot is a navigation hint, not a reach constraint.
+            old_search=getattr(self,'_search_whole_placement_surface',False)
+            old_rank=getattr(self,'_placement_rank_from_dock',False)
+            if room == 'dining':
+                self._search_whole_placement_surface=True
+                self._placement_rank_from_dock=True
+            try:
+                return super().prepare_destination()
+            finally:
+                self._search_whole_placement_surface=old_search
+                self._placement_rank_from_dock=old_rank
         from scipy.spatial.transform import Rotation
 
         from cross_episode_sim.env.household_surfaces import candidates, surface
@@ -442,7 +453,8 @@ class PhysicalCompositeEnvironment:
         self.room_navigation_points={}
         if params.get('base_layout'):
             from cross_episode_sim.generation.sampled_house import validate_live_house
-            validation=validate_live_house(c,self.manifest['room_graph'],self.output)
+            validation=validate_live_house(c,self.manifest['room_graph'],self.output,
+                                           params['base_layout'].get('dining_policy'))
             self.room_navigation_points=validation['room_navigation_points']
         c.report['scope']='Independent composite: '+self.config['task']
         self.roles = {i['role']: i for i in self.manifest['bindings']}
@@ -548,11 +560,6 @@ class PhysicalCompositeEnvironment:
                 center,half=c.model.geom_aabb[gid,:3],c.model.geom_aabb[gid,3:]
                 if np.all(local[:,:2]>=center[:2]-half[:2]-.003) and np.all(local[:,:2]<=center[:2]+half[:2]+.003):
                     region='interior'
-            if support == 'dining_table':
-                matches = [name for name, xy in self.regions.items()
-                           if np.linalg.norm(body.xpos[:2]-xy[:2]) < .07]
-                if len(matches) == 1:
-                    region = matches[0]
             objects[role] = dict(category=info['category'], support=support, region=region, position=body.xpos.tolist(),
                 quaternion=body.xquat.tolist())
             if 'color' in info:
@@ -629,9 +636,10 @@ class PhysicalCompositeEnvironment:
         c=self.controller
         if target in getattr(self, 'room_targets', {}):
             carrying = self.held() is not None
-            if carrying: c.tuck_loaded_for_navigation()
+            goal = np.asarray(self.room_targets[target])
+            if carrying: c.tuck_loaded_for_navigation(navigation_goal=goal, face=0.)
             else: c.tuck_for_navigation()
-            return c.task_navigate(np.asarray(self.room_targets[target]), carrying, face=0.)
+            return c.task_navigate(goal, carrying, face=0.)
         key='microwave' if target in ('microwave_start','microwave_stop') else target
         binding=self.fixture_bindings[key]
         if binding.get('leaves') and any(abs(float(c.data.joint(leaf['joint']).qpos[0])) > .5
@@ -718,7 +726,11 @@ class PhysicalCompositeEnvironment:
     def verify_setup(self, config):
         state = self.snapshot()
         expected = self.specification['objects']
-        return dict(objects_on_requested_supports=all(state['objects'][r]['support'] == o['support'] for r, o in expected.items()),
+        extra={}
+        if config.get('dataset_protocol') in ('all_open_v2', 'all_open_fixed_v3', 'all_open_fixed_v4'):
+            from cross_episode_sim.generation.all_open_geometry import verify_episode
+            extra=verify_episode(self,config)
+        return dict(**extra,objects_on_requested_supports=all(state['objects'][r]['support'] == o['support'] for r, o in expected.items()),
                     empty_hand=state['held'] is None,
                     initial_robot_clear=self.controller.report.get('max_unintended_robot_penetration_m',0.) < .001,
                     parameters_applied=self.manifest['scene_parameters'] == config['scene'])

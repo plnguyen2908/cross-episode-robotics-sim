@@ -26,6 +26,9 @@ CATEGORIES = {
 }
 
 
+DRAWER_START_MAX_HEIGHT = .105
+
+
 def select_assets(specification, params, rows=None, rejected=None):
     """Select repeatable instances; do not relabel unrelated assets as groceries."""
     if rows is None:
@@ -98,6 +101,16 @@ def select_assets(specification, params, rows=None, rejected=None):
             pool.sort(key=lambda r: geometry[r['key']][1][2])
         if cat == 'food_container':
             pool.sort(key=lambda r: max(geometry[r['key']][1][:2]))
+        if any(o['category'] == cat and o['support'] == 'cup_drawer' for o in requests.values()):
+            # v4 drawer starts: the drawer must slide shut and open again over the
+            # object. Clear-and-store closes it over 10.4 cm mugs; an 11.7 cm bowl jammed.
+            short = [r for r in pool if geometry[r['key']][1][2] <= DRAWER_START_MAX_HEIGHT]
+            for r in pool:
+                if r not in short and rejected is not None:
+                    rejected.append(dict(key=r['key'], reason='too tall to start inside the drawer',
+                                         height_m=float(geometry[r['key']][1][2]),
+                                         maximum_m=DRAWER_START_MAX_HEIGHT))
+            pool = sorted(short, key=lambda r: geometry[r['key']][1][2])
         if cat == 'bowl' and 'kitchen_cabinet' in specification.get('fixtures', []):
             pool.sort(key=lambda r: max(geometry[r['key']][1][:2]))
         if stove_cookware:
@@ -133,6 +146,19 @@ def select_assets(specification, params, rows=None, rejected=None):
 def native_house(output, params):
     import os
     import subprocess
+    if params.get('fixed_house'):
+        from .fixed_houses import copy_house
+        return copy_house(Path(params['fixed_house']), output)
+    if params.get('matched_scene'):
+        # Copy the accepted physical scene; a repeated RNG seed is insufficient.
+        import shutil
+        parent=Path(params['matched_scene'])
+        for name in ('static_native_scene.xml','base_layout.json','room_graph.json',
+                     'base_layout_validation.json','resolved_route.json','room_doors.json',
+                     'dining_transforms.json'):
+            shutil.copy2(parent/name,output/name)
+        shutil.copy2(output/'static_native_scene.xml',output/'scene.xml')
+        return output/'scene.xml',json.loads((output/'dining_transforms.json').read_text())
     params_path = output/'scene_parameters.json'
     native_params = dict(params)
     if params.get('base_layout'):
@@ -147,6 +173,10 @@ def native_house(output, params):
         from .sampled_house import build_sampled_house
         transforms=build_sampled_house(output/'scene.xml',params)
         (output/'dining_transforms.json').write_text(json.dumps(transforms,indent=2))
+    if params.get('all_open_dataset'):
+        # Base builder has already made external asset paths absolute.
+        import shutil
+        shutil.copy2(output/'scene.xml',output/'static_native_scene.xml')
     return output/'scene.xml', json.loads((output/'dining_transforms.json').read_text())
 
 
@@ -168,7 +198,7 @@ def build_scene(output, params, specification):
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     settings = params.get('base_layout')
-    limit = int(settings.get('setup_attempts', 3)) if settings else 1
+    limit = 1 if params.get('matched_scene') or params.get('fixed_house') else int(settings.get('setup_attempts', 3)) if settings else 1
     if not 1 <= limit <= 10:
         raise ValueError('setup_attempts must be between 1 and 10')
     rng = np.random.default_rng(settings['seed']) if settings else None
@@ -331,7 +361,28 @@ def _build_scene_once(output, params, specification):
                     center[side] = (lo[side]+.03-(low[side]-origin[side])
                                     if hinge > (lo[side]+hi[side])/2 else
                                     hi[side]-.03-(high[side]-origin[side]))
+            group = [i for i in allocation_order if i['source'] == info['source']]
+            if len(group) > 1:
+                # v4 start rules allow two objects in one drawer/fridge shelf:
+                # give each its own slot across the opening, never overlapping.
+                if info['source'] == 'fridge':
+                    root_id = m.body(bindings['fridge']['support']).id
+                    outward = (d.xmat[root_id].reshape(3, 3) @ np.array([0., -1., 0.]))[:2]
+                    side = 1-int(np.argmax(np.abs(outward)))
+                else:
+                    side = int(np.argmax((hi-lo)[:2]))
+                k, n = group.index(info), len(group)
+                slot = (hi[side]-lo[side])/n
+                width = high[side]-low[side]
+                if width > slot-.01:
+                    raise ValueError(f"{n} objects do not fit side by side in {info['source']}: "
+                                     f"{width:.3f} m object, {slot:.3f} m slot")
+                origin = d.body(info['body']).xpos
+                center[side] = lo[side]+(k+.5)*slot-((low[side]+high[side])/2-origin[side])
             center[2] = hi[2] - (low[2]-d.body(info['body']).xpos[2]) + .002
+            if info['source'] == 'cup_drawer' and high[2]-low[2] > DRAWER_START_MAX_HEIGHT:
+                raise ValueError(f"{info['body']} is {high[2]-low[2]:.3f} m tall; drawer starts allow "
+                                 f"{DRAWER_START_MAX_HEIGHT} m so the drawer can slide over it")
             info['position'] = center.tolist()
         elif 'position' not in info:
             fractions = sorted(np.linspace(.05,.95,61),key=lambda f:abs(f-(index+.5)/len(infos)))
@@ -374,7 +425,12 @@ def _build_scene_once(output, params, specification):
         spawn=[2.,-1.4,np.pi/2]
     if 'microwave' in bindings:
         spawn=[3.03,-1.55,np.pi/2]
+    if params.get('matched_scene'):
+        spawn=json.loads((Path(params['matched_scene'])/'task_manifest.json').read_text())['robot_spawn']
     room_graph = json.loads((output/'room_graph.json').read_text()) if (output/'room_graph.json').exists() else None
+    if 'start_room_index' in params:
+        from .fixed_houses import spawn_in_room
+        spawn = spawn_in_room(scene, room_graph, params, output)
     manifest = dict(resolved_route=json.loads((output/'resolved_route.json').read_text()) if (output/'resolved_route.json').exists() else None, room_graph=room_graph, appearance=appearance, observation_modalities=['navigation_rgb','navigation_depth_m','wrist_rgb','wrist_depth_m'], video_panels=['navigation_rgb','navigation_depth','wrist_rgb','wrist_depth'], depth_display_range_m=[0,8], observation_cameras=['robot_0/navigation_cam','robot_0/wrist_cam'], task='composite', robot_spawn=spawn, seed=params['seed'], scene_xml=str(scene.resolve()),
         robot='franka_tidybot', bindings=infos, background=[], supports=supports, fixture_bindings=bindings, surfaces=surfaces,
         dynamic_fixtures=[leaf['body'] for b in bindings.values() for leaf in b.get('leaves', [b])],

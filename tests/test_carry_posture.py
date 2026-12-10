@@ -41,6 +41,18 @@ def test_rejected_route_restores_flags_and_does_not_change_posture():
     assert 'payload collides' in log[-1]['carry_posture_choice']['reason']
 
 
+def test_room_detour_preflight_uses_requested_goal_not_payload_destination():
+    c, log, homes = controller()
+    c.dock_candidates = lambda *a: (_ for _ in ()).throw(AssertionError('must not plan to placement dock'))
+    def plan(goal, carrying, face):
+        np.testing.assert_allclose(goal, [8.8, -2.396])
+        assert carrying and face == 0.
+        return [np.zeros(3), np.array([*goal, face])]
+    c.plan_route = plan
+    assert retain_if_route_clear(c, navigation_goal=[8.8, -2.396], face=0.)
+    np.testing.assert_allclose(c._accepted_route[-1], [8.8, -2.396, 0.])
+
+
 def test_retained_posture_rejects_route_that_cannot_execute_forward(monkeypatch):
     from cross_episode_sim.navigation import checked_route
     c,log,homes=controller()

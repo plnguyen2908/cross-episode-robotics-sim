@@ -1,4 +1,4 @@
-"""Duration-budgeted pilot splits, with portable inventories and layout previews."""
+"""Duration-budgeted fine-tuning and evaluation sets, with portable inventories."""
 import argparse
 import json
 import os
@@ -9,6 +9,7 @@ from pathlib import Path
 
 from .composite_pilot import TASKS, completed_result, scene_hash, validate_config
 from .variation_sampling import sample_file
+from .dataset_naming import SET_NAMES, normalize_split, split_metadata
 
 # Successful seconds required PER TASK, not shared across tasks.
 SPLITS = {'train': 3600., 'test_two_rooms': 900., 'test_multi_room': 900.}
@@ -27,6 +28,7 @@ def write(path, value):
 
 
 def episode_config(split, task, index, seed):
+    split = normalize_split(split)
     # Extend seed blocks without crossing split/task domains; preserve old seeds
     # for the first 10,000 attempts so existing saved batches resume unchanged.
     ordinal = list(TASKS).index(task)
@@ -50,7 +52,25 @@ def episode_config(split, task, index, seed):
     return c
 
 
-def summarize(split_root):
+def completed_skill_history(report, calls):
+    """A completed recipe may contain rolled-back attempts followed by recovery.
+
+    execute_plan only sets calls_completed after every requested step succeeds;
+    the worker sets success after semantic scoring and final video creation.
+    Keep failed attempts in the audit trail rather than deleting their evidence.
+    """
+    if not calls or report.get('success') is not True or report.get('calls_completed') is False:
+        return False
+    goals = report.get('goal_evidence')
+    if goals is not None and (not goals or not all(v is True for v in goals.values())):
+        return False
+    if all(call.get('success') is True for call in calls):
+        return True  # Also support older successful reports without recipe metadata.
+    return (report.get('calls_completed') is True and bool(goals)
+            and report.get('calls') == calls and calls[-1].get('success') is True)
+
+
+def summarize(split_root, episode_filter=None):
     """Count only finalized successful episodes; keep all raw failures in batches."""
     episodes = []
     inventory = {}
@@ -61,10 +81,12 @@ def summarize(split_root):
             folder = batch / c['episode_id']
             if not completed_result(folder):
                 continue
-            calls = read(folder / 'skill_calls.json', [])
-            if not calls or not all(call.get('success') is True for call in calls):
+            if episode_filter is not None and not episode_filter(folder, c):
                 continue
+            calls = read(folder / 'skill_calls.json', [])
             report = read(folder / 'report.json', {})
+            if not completed_skill_history(report, calls):
+                continue
             from cross_episode_sim.recording.onboard_streams import episode_video
             video = episode_video(folder, report)
             if video is None:
@@ -114,6 +136,8 @@ def summarize(split_root):
     result = dict(episodes=episodes, successful_seconds=sum(totals.values()),
                   per_task_seconds=totals, coverage=coverage,
                   duration_basis='finalized 1x video; whole successful episodes, including explicit waits')
+    if split_root.name in SPLITS:
+        result.update(split_metadata(split_root.name))
     write(split_root/'manifest.json', result)
     write(split_root/'objects.json', list(inventory.values()))
     lines = ['# Objects used in successful episodes', '', '| Asset ID | Categories | Episodes |', '| --- | --- | --- |']
@@ -139,6 +163,7 @@ def write_task_manifests(split_root, summary, inventory):
         objects = [dict(asset, episodes=sorted(ids.intersection(asset['episodes'])))
                    for asset in inventory.values() if ids.intersection(asset['episodes'])]
         write(target/'manifest.json', dict(task=task, split=split, episodes=rows,
+              **split_metadata(split),
               target_seconds=SPLITS[split], successful_seconds=summary['per_task_seconds'][task],
               coverage=summary['coverage'][task],
               complete=not needs_more(summary,task,SPLITS[split],split)))
@@ -146,6 +171,7 @@ def write_task_manifests(split_root, summary, inventory):
 
 
 def needs_more(summary, task, budget, split):
+    split = normalize_split(split)
     cov = summary['coverage'][task]
     return (summary['per_task_seconds'][task] < budget
             or not set(TASKS[task]['procedures']).issubset(cov['procedures'])
@@ -248,7 +274,7 @@ def generate_continuously(root, split, summary, workers, seed, timeout, prepare_
             if next_job() is None: break
         return summary
     with tqdm(total=SPLITS[split]*len(TASKS)/60, initial=summary['successful_seconds']/60,
-              desc=split+' successful minutes', unit='min') as progress:
+              desc=SET_NAMES[split]+' successful minutes', unit='min') as progress:
         def completed(job, result):
             nonlocal summary
             job_batch,c = job
@@ -260,7 +286,13 @@ def generate_continuously(root, split, summary, workers, seed, timeout, prepare_
             summary = summarize(root)
             progress.update((summary['successful_seconds']-previous)/60)
             progress.set_postfix_str(' | '.join(f"{t}: {summary['per_task_seconds'][t]/60:.1f}/{SPLITS[split]/60:g}m" for t in TASKS))
-            tqdm.write(c['episode_id']+(': PASS' if result['success'] else ': FAIL; sampling replacement'))
+            if result['success']:
+                outcome = ': PASS'
+            elif needs_more(summary, c['task'], SPLITS[split], split):
+                outcome = ': FAIL; task still needs successful data'
+            else:
+                outcome = ': FAIL; task quota and coverage met; no replacement needed'
+            tqdm.write(c['episode_id'] + outcome)
         run_continuous_queue(next_job, lambda job: run_dataset_episode(job,timeout), completed, workers)
     return summary
 
@@ -268,13 +300,15 @@ def generate_continuously(root, split, summary, workers, seed, timeout, prepare_
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--output', type=Path, required=True)
-    p.add_argument('--split', choices=['all', *SPLITS], default='all')
+    p.add_argument('--split', choices=['all', 'fine_tuning', *SPLITS], default='all',
+                   help='fine_tuning is the preferred alias for the stored train split')
     p.add_argument('--workers', type=int, default=8)
     p.add_argument('--seed', type=int, default=123)
     p.add_argument('--timeout', type=float, default=7200)
     p.add_argument('--prepare-only', action='store_true')
     p.add_argument('--collect-only', action='store_true')
     a = p.parse_args()
+    a.split = normalize_split(a.split)
     if a.workers < 1 or not 0 <= a.seed < 1000000:
         p.error('Require positive workers and seed in [0,1000000)')
     if not a.prepare_only and not a.collect_only:
@@ -312,6 +346,7 @@ def main():
         if a.collect_only:
             done = not any(needs_more(summary,t,SPLITS[split],split) for t in TASKS)
             write(root/'status.json', dict(complete=done, target_seconds=SPLITS[split]*len(TASKS),
+                                          **split_metadata(split),
                                           target_seconds_per_task=SPLITS[split],
                                           actual_seconds=summary['successful_seconds']))
             continue
@@ -319,6 +354,7 @@ def main():
                                         a.timeout, a.prepare_only)
         done = not any(needs_more(summary,t,SPLITS[split],split) for t in TASKS)
         write(root/'status.json', dict(complete=done, target_seconds=SPLITS[split]*len(TASKS),
+                                          **split_metadata(split),
                                           target_seconds_per_task=SPLITS[split],
                                       actual_seconds=summary['successful_seconds']))
         complete &= done

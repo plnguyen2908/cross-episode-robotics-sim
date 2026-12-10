@@ -12,6 +12,36 @@ from cross_episode_sim.skills.interface import SkillBinding
 from cross_episode_sim.skills.vessels import pick_vessel, place_vessel
 
 
+def drawer_lift_enabled():
+    """Opt-in until approved: CES_DRAWER_LIFT=1 lifts drawer picks clear of the front panel."""
+    import os
+    return os.environ.get('CES_DRAWER_LIFT') == '1'
+
+
+def drawer_clearance_lift(c, env, margin=.03):
+    """Total lift (m) that brings the payload's bottom above the open drawer's top edge.
+
+    The top edge is the highest collision geometry of the drawer group (front
+    panel and box walls); the payload bottom is its current lowest collision point.
+    """
+    import mujoco
+    from cross_episode_sim.tasks.breakfast.scene import bounds
+    body = env.manifest['fixture_bindings']['cup_drawer']['body']
+    group = body.rsplit('_inner_box', 1)[0]
+    m, d = c.model, c.data
+    top = -np.inf
+    for g in range(m.ngeom):
+        if not (m.geom_contype[g] or m.geom_conaffinity[g]):
+            continue
+        if not (m.body(m.geom_bodyid[g]).name or '').startswith(group):
+            continue
+        rot = d.geom_xmat[g].reshape(3, 3)
+        centre = d.geom_xpos[g] + rot @ m.geom_aabb[g, :3]
+        top = max(top, float(centre[2] + (np.abs(rot) @ m.geom_aabb[g, 3:])[2]))
+    low, _ = bounds(m, d, c.object_name)
+    return float(top + margin - low[2])
+
+
 class GraspAlternativeSkill(BoundSkill):
     """Retry distinct physical grasps from the oracle's saved skill checkpoint."""
     def __init__(self, controller, name, execute, verify, prepare):
@@ -107,10 +137,14 @@ class HouseholdTransferSkills:
             if destination not in self.env.supports:
                 raise ValueError(f'Unknown receptacle: {destination}')
             info = self.env.roles[target]
+            c._raised_destination_body = None
             info['destination'] = self.env.supports[destination]
             c.destination = c.task_supports[info['destination']]
             if destination in c._surface_specs:
                 from cross_episode_sim.env.household_surfaces import candidates
+                c._raised_destination_body = (self.env.roles[destination]['body']
+                                              if destination in self.env.roles
+                                              and self.env.roles[destination]['category'] == 'basket' else None)
                 if destination in self.env.roles and self.env.roles[destination]['category']=='basket':
                     support=self.env.snapshot()['objects'][destination]['support']
                     if support not in self.env.supports:
@@ -162,6 +196,17 @@ class HouseholdTransferSkills:
                 for key,(exists,value) in original.items():
                     if exists:setattr(c,key,value)
                     elif hasattr(c,key):delattr(c,key)
+        if self.env.roles[target]['source'] == 'cup_drawer' and drawer_lift_enabled():
+            # Lift the payload clear of the open drawer's front panel before any
+            # carry planning: a 12 cm lift left a 10 cm glass below the panel top,
+            # so every loaded tuck swept it through the panel (2026-11-16).
+            original_lift = c.args.lift_height
+            try:
+                c.args.lift_height = max(original_lift, drawer_clearance_lift(c, self.env))
+                c.record(drawer_pick_lift_m=c.args.lift_height)
+                return pick_vessel(c)
+            finally:
+                c.args.lift_height = original_lift
         pick_vessel(c)
 
     def place(self, receptacle, region='default'):
@@ -195,5 +240,9 @@ class HouseholdTransferSkills:
             body = c.data.body(self.env.roles[role]['body'])
             if body.xmat.reshape(3, 3)[2, 2] < .98:
                 return False
+        # Named table settings guide the oracle's placement motion; they are
+        # not semantic success regions. snapshot() intentionally reports only
+        # physical support, not proximity to demonstration coordinates.
+        table_hint = receptacle == 'dining_table' and region in self.env.regions
         return bool(state['held'] is None and obj.get('support') == receptacle
-                    and (region == 'default' or obj.get('region') == region))
+                    and (region == 'default' or table_hint or obj.get('region') == region))

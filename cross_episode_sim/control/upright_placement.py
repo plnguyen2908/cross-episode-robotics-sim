@@ -5,7 +5,7 @@ from scipy.spatial.transform import Rotation
 
 def upright_targets(vertices, source_rotation, preferred, low, high, outward,
                     approach_yaw_change, obstacles=(), supported=None,
-                    search_surface=False, excluded_regions=()):
+                    search_surface=False, excluded_regions=(), approach_xy=None):
     """Keep native upright orientation, vary world yaw and nearby surface sites.
 
     Obstacles are occupied or reserved world AABBs. ``supported`` additionally
@@ -66,6 +66,15 @@ def upright_targets(vertices, source_rotation, preferred, low, high, outward,
             offsets = [(float(x), depth) for x in sorted(set(lateral))
                        if first <= x <= last for depth in depths]
             offsets.sort(key=lambda item: (item[1], abs(item[0])))
+            if approach_xy is not None:
+                # A semantic table goal is not tied to a place-setting slot.
+                # Rank the *whole* supported surface from the current dock;
+                # otherwise repeated redocks keep targeting the far edge.
+                def distance_from_dock(item):
+                    xy = (np.asarray(preferred)[:2] + item[0]*tangent
+                          + (front_offset+item[1])*inward)
+                    return float(np.linalg.norm(xy-np.asarray(approach_xy)[:2]))
+                offsets.sort(key=distance_from_dock)
         options = []
         for lateral, depth in offsets:
             pose = np.eye(4)

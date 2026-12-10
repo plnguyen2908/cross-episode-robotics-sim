@@ -10,6 +10,71 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 
+# Wrapped chocolate bars from RoboCasa's Objaverse set, chosen by the user on
+# 2026-11-15. Thin unwrapped slabs are excluded: lying flat they leave no
+# height for the fingers. Long axis is y, thickness is z in these models.
+# bar_7 (2.0 cm thick) was dropped: it fell back to edge pushing. The kept bars
+# are scaled to the old snack cube's 7 cm side so a direct top grasp has depth.
+SNACK_BAR_MODELS = ('objaverse/bar/bar_10', 'objaverse/bar/bar_6')
+SNACK_BAR_WIDTH = .07
+SNACK_BAR_MASS = .08
+
+
+def add_bar_mesh(root, body, name, model):
+    """Import a RoboCasa bar (textured visual mesh + convex collision pieces).
+
+    Returns top-down grasp hypotheses across the bar's width, at three points
+    along its length. They are hypotheses only; the atomic pick checks decide.
+    """
+    from pathlib import Path
+    from cross_episode_sim.paths import robocasa_dir
+    folder = Path(robocasa_dir())/'models/assets/objects'/model
+    source = ET.parse(folder/'model.xml').getroot()
+    region = source.find(".//body[@name='object']/geom[@name='reg_bbox']")
+    factor = SNACK_BAR_WIDTH/(2*float(region.get('size').split()[0]))
+    assets = root.find('asset')
+    rename = {}
+    for node in source.find('asset'):
+        node = deepcopy(node)
+        old = node.get('name')
+        rename[old] = name+'_'+old
+        node.set('name', rename[old])
+        if node.get('file'):
+            node.set('file', str((folder/node.get('file')).resolve()))
+        if node.tag == 'mesh' and node.get('scale'):
+            node.set('scale', ' '.join(str(float(v)*factor) for v in node.get('scale').split()))
+        if node.get('texture') in rename:
+            node.set('texture', rename[node.get('texture')])
+        assets.append(node)
+    obj = source.find(".//body[@name='object']")
+    collision = [g for g in obj.findall('geom') if g.get('class') == 'collision']
+    visual = [g for g in obj.findall('geom') if g.get('group') == '1' and g.get('type') == 'mesh']
+    half = np.fromstring(region.get('size'), sep=' ')*factor
+    centre = np.fromstring(region.get('pos'), sep=' ')*factor
+    # Body origin at the bar's bottom centre, like the authored box prop.
+    offset = ' '.join(map(str, -centre + np.array([0, 0, half[2]])))
+    frame = ET.SubElement(body, 'body', name=name+'_mesh_frame', pos=offset)
+    volume = 8*np.prod(half)
+    for k, g in enumerate(collision):
+        ET.SubElement(frame, 'geom', name=f'{name}_package_{k}', type='mesh', mesh=rename[g.get('mesh')],
+                      group='0', density=str(SNACK_BAR_MASS/volume), friction='1.0 0.01 0.001',
+                      rgba='.5 .3 .1 1')
+    for k, g in enumerate(visual):
+        ET.SubElement(frame, 'geom', name=f'{name}_package_visual_{k}', type='mesh',
+                      mesh=rename[g.get('mesh')], material=rename[g.get('material')],
+                      contype='0', conaffinity='0', group='1', mass='0')
+    poses = []
+    height = 2*half[2]
+    for along in (0., -.035, .035):
+        for depth in (.010, .016, .023):
+            for yaw in (0, 90, 180, 270):
+                pose = np.eye(4)
+                pose[:3, :3] = Rotation.from_euler('z', yaw, degrees=True).as_matrix() @ np.diag([1., -1., -1.])
+                pose[:3, 3] = [0, along, max(height-depth, .45*height)]
+                poses.append(pose)
+    return poses
+
+
 def add_prop(root, output, role, item, variant):
     scale = 1.08 if variant == 'same_category_alternatives' else 1.
     name = role+'_prop'
@@ -22,7 +87,9 @@ def add_prop(root, output, role, item, variant):
             rgba=color, mass=str(mass), friction='1.0 0.01 0.001', group='0')
         visual = dict(geom.attrib, name=name+'_'+key+'_visual', contype='0', conaffinity='0', group='1', mass='0')
         ET.SubElement(body, 'geom', **visual)
-    if item['category'] == 'snack_box':
+    if item['category'] == 'snack_box' and item.get('snack_model'):
+        candidates.extend(add_bar_mesh(root, body, name, item['snack_model']))
+    elif item['category'] == 'snack_box':
         box('package', [0,0,.04], [.025,.035,.04], '.85 .48 .10 1', .08)
         for yaw in (0,90,180,270):
             pose = np.eye(4)
@@ -59,7 +126,8 @@ def add_prop(root, output, role, item, variant):
     asset_body=deepcopy(body);asset_body.set('pos','0 0 0')
     ET.SubElement(asset_root,'worldbody').append(asset_body)
     ET.ElementTree(asset_root).write(model_path)
-    return dict(body=name,asset='authored/'+item['category'],key=name,
+    asset='authored/'+item['category'] if not item.get('snack_model') else 'robocasa/'+item['snack_model']
+    return dict(body=name,asset=asset,key=name,
         grasp_path=str(path.resolve()),setup={'object_scale':[scale]*3,'source':'authored',
-            'asset':'authored/'+item['category'],'model_xml':str(model_path.resolve())},recording=str(output),
+            'asset':asset,'model_xml':str(model_path.resolve())},recording=str(output),
         evidence=[],annotation_policy='analytic hypotheses; requires physical validation')

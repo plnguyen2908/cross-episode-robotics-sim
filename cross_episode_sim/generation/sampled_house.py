@@ -89,6 +89,11 @@ def build_sampled_house(scene, params):
                 layout = sample_two_room_layout(candidate_seed, bounds, room_area=area)
             else:
                 layout=sample_growth_layout(candidate_seed,bounds,settings['room_count'],5.,settings.get('loop_probability',.8),room_area=area)
+            if settings.get('dining_policy'):
+                from .all_open_geometry import distant_dining
+                layout=distant_dining(layout, 1 if settings['room_count']==2 else 2)
+            if settings.get('require_alternate_path') and len(layout['kitchen_dining_paths']) < 2:
+                raise ValueError('Fixed house needs an alternate open kitchen-to-dining path')
             route=resolve_route(layout,settings.get('route','default'),params.get('room_doors'))
             layout['furniture_instance_seed']=params.get('furniture_instance_seed')
             if layout['furniture_instance_seed'] is not None:
@@ -120,7 +125,7 @@ def build_sampled_house(scene, params):
     raise ValueError(f'No valid sampled house after {len(rejections)} attempts; see base_layout_validation.json')
 
 
-def validate_live_house(controller, layout, output):
+def validate_live_house(controller, layout, output, distance_policy=None):
     """Check final furnished geometry with opened-door scratch data, never live edits."""
     import mujoco
     from types import SimpleNamespace
@@ -159,5 +164,8 @@ def validate_live_house(controller, layout, output):
     if bad:raise ValueError('Initial robot intersects sampled scene: '+str(bad[:3]))
     result=dict(room_navigation_points=navigation_points,room_circulation=circulation,common_open_door_components=sorted(common),initial_robot_clear=True,
                 scope='static footprint; atomic execution must verify carried-arm and contact feasibility')
+    if distance_policy:
+        from .all_open_geometry import validate_distances
+        result['dining_distance']=validate_distances(nav,clearance,layout,distance_policy,output)
     (output/'final_layout_validation.json').write_text(json.dumps(result,indent=2))
     return result

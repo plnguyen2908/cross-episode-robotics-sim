@@ -1,0 +1,41 @@
+name: all_open_fixed_v4
+task_revision: dining_transfers_v2
+status: implemented_not_yet_physically_qualified
+decided: 2026-11-15 (user)
+builds_on: all_open_fixed_v3
+kept_from_v3:
+  splits: [fine_tuning, test_same_map]
+  tasks: [set_table, clear_and_store, prepare_and_serve_meal, warm_two_pots]
+  note: v3 kept episodes keep their v3 start locations (mostly counter); sort groceries is regenerated
+house_geometry:
+  fine_tuning_and_same_map: the v3 fixed houses (2, 3, 4, 5 rooms), unchanged
+  test_new_map: new unseen 3, 4 and 5 room houses, dining farthest by traversable path
+  dev_new_map: separate unseen 3, 4 and 5 room houses (never the test_new_map houses)
+  room_doors: all_open
+start_locations:
+  choose_location_before_placing_objects: true
+  set_table: {bowl: [kitchen_counter], cup: [kitchen_counter, drawer]}
+  drawer_start_max_object_height_m: 0.105
+  prepare_and_serve_meal: {food_container: [kitchen_counter, fridge], drink_bottle: [fridge]}
+  warm_two_pots: {pot: [kitchen_counter]}
+  unpack_and_sort_groceries: {drink_bottle: [dining_table, fridge], snack: [dining_table]}
+  clear_and_store: unchanged (dining table)
+  cabinet_starts: none
+  max_objects_per_container: 2
+  closed_containers: opened before the first pick from them and closed after their last object is placed
+grocery_snacks: authored orange box prop (5 x 7 x 8 cm); prompt calls them 'small boxes'. Chocolate bars dropped 2026-11-16 (too long: basket fit and carry-route failures)
+targets_successful_episodes_total:
+  fine_tuning: 500
+  test_same_map: 200
+  test_new_map: 100
+  dev_same_map: 25
+  dev_new_map: 25
+coverage:
+  main_splits: every task, every house, every robot start room has at least one success; at least max(5, room_count) distinct scenes per task per house
+  dev_splits: 5 per task per split, spread over different start rooms, including at least one episode with all objects on open surfaces
+  pending_or_failed_episodes_count: false
+memory_lists:
+  rule: each same-layout test/dev episode gets the history (fine-tuning) episodes of the same task in the same house
+  shared: one list file per (house, task); all episodes of that house and task use the identical list
+  freeze: provisional while history is generated; frozen once history reaches its target (scripts/v4_memory_lists.py --freeze)
+  location: runs/all_open_fixed_v4/memory/{lists/,index.json}

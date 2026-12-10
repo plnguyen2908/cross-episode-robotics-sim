@@ -4,12 +4,16 @@ from time import monotonic
 import numpy as np
 
 
-def retain_if_route_clear(c):
+def retain_if_route_clear(c, *, navigation_goal=None, face=0.):
     if not getattr(c,'holding_loaf',False):
         return False
     info=c.object_info[c.object_name]
     skip=getattr(c,'_public_dock_skip',0)
-    docks=list(islice(c.dock_candidates(info['destination'],info['destination_position']),skip,skip+4))
+    # A room detour is a navigation goal in its own right, not the held
+    # object's eventual placement destination (which may still be its source).
+    docks = ([np.array([*np.asarray(navigation_goal)[:2], face], dtype=float)]
+             if navigation_goal is not None else
+             list(islice(c.dock_candidates(info['destination'],info['destination_position']),skip,skip+4)))
     if not docks:return False
     original_undock=getattr(c,'_pickup_pre_nav_undock',0.)
     original_blended=getattr(c,'_cross_room_requires_blended',False)

@@ -157,6 +157,8 @@ class ExecutionCheckpoint:
         state = np.empty(mujoco.mj_stateSize(c.model, mujoco.mjtState.mjSTATE_INTEGRATION))
         mujoco.mj_getState(c.model, c.data, state, mujoco.mjtState.mjSTATE_INTEGRATION)
         np.savez_compressed(folder/'failure_state.npz', state=state)
+        mujoco.mj_getState(c.model, self.data, state, mujoco.mjtState.mjSTATE_INTEGRATION)
+        np.savez_compressed(folder/'checkpoint_state.npz', state=state)
         entry = dict(phase=phase, error=str(error), accepted=False,
                      checkpoint_time=float(self.data.time), failed_time=float(c.data.time),
                      discarded_samples=len(rows), folder=str(folder))

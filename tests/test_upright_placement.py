@@ -109,6 +109,26 @@ class UprightPlacementTest(unittest.TestCase):
         self.assertTrue(targets)
         self.assertTrue(all(p[1, 3] > .1 for p in targets))
 
+    def test_semantic_table_search_follows_dock_not_original_slot(self):
+        # Original slot is at the opposite end of a long table. Redocking
+        # must offer reachable nearby sites while leaving the first pot clear.
+        first_pot=(np.array([-.75,-.50,.9]),np.array([-.45,-.20,1.2]))
+        dock=np.array([-.65,-.88])
+        targets=self.targets(search_surface=True,approach_xy=dock,
+                             obstacles=[first_pot])
+        self.assertTrue(targets)
+        self.assertLess(np.linalg.norm(targets[0][:2,3]-dock), .7)
+        self.assertLess(targets[0][0,3], .1)
+        for pose in targets:
+            points=self.vertices@pose[:3,:3].T+pose[:3,3]
+            lo,hi=points.min(0),points.max(0)
+            self.assertTrue(np.all(lo[:2]>=self.low[:2]+.005))
+            self.assertTrue(np.all(hi[:2]<=self.high[:2]-.005))
+            self.assertFalse(np.all(lo[:2]-.025<first_pot[1][:2])
+                             and np.all(hi[:2]+.025>first_pot[0][:2]))
+        self.assertEqual(self.targets(search_surface=True,approach_xy=dock,
+                                      supported=lambda lo,hi:False),[])
+
 
 if __name__ == '__main__':
     unittest.main()

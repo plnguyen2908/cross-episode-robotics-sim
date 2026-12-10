@@ -38,6 +38,35 @@ from molmo_spaces.utils.scene_maps import ProcTHORMap
 log = logging.getLogger(__name__)
 
 
+def _room_door_candidates(model, positions, padding):
+    """Reconsider a closed leaf's raster footprint using live physics below.
+
+    The static renderer does not recognize authored ``room_door_*`` leaves.
+    Its closed-door silhouette must not veto cells after the door opens. This
+    only expands the broad-phase candidates; it never marks a cell reachable.
+    Frames, walls, and the current leaf geometry still participate in collision
+    checks, followed by exact robot/payload sweeps during route planning.
+    """
+    selected = np.zeros(len(positions), dtype=bool)
+    bodies = np.array([(model.body(i).name or '').startswith('room_door_')
+                       for i in range(model.nbody)])
+    gids = np.flatnonzero(bodies[model.geom_bodyid])
+    if not len(gids):
+        return selected
+    closed = mujoco.MjData(model)
+    for j in range(model.njnt):
+        if (model.joint(j).name or '').startswith('room_door_'):
+            closed.qpos[model.jnt_qposadr[j]] = 0.
+    mujoco.mj_kinematics(model, closed)
+    for gid in gids:
+        rotation = closed.geom_xmat[gid].reshape(3, 3)
+        center = closed.geom_xpos[gid] + rotation @ model.geom_aabb[gid, :3]
+        extent = np.abs(rotation) @ model.geom_aabb[gid, 3:]
+        selected |= np.all(np.abs(positions[:, :2]-center[:2]) <=
+                           extent[:2]+padding, axis=1)
+    return selected
+
+
 def _floor_root_ids(model) -> np.ndarray:
     """Root body ids whose name marks them as floor (contacts with these are OK)."""
     ids = []
@@ -167,7 +196,10 @@ def compute_physics_reachable_map(
     # Cell-center pixel lattice and static-map prefilter
     center_r = np.arange(n_rows) * stride + stride // 2
     center_c = np.arange(n_cols) * stride + stride // 2
-    candidate = occ[np.ix_(center_r, center_c)]
+    candidate = occ[np.ix_(center_r, center_c)].copy()
+    rr, cc = np.meshgrid(center_r, center_c, indexing='ij')
+    all_centers = base_map.pos_px_to_m(np.column_stack((rr.ravel(), cc.ravel())))
+    candidate |= _room_door_candidates(model, all_centers, grid_size / 2).reshape(candidate.shape)
 
     cand_rows, cand_cols = np.nonzero(candidate)
     centers_px = np.stack([center_r[cand_rows], center_c[cand_cols]], axis=1)

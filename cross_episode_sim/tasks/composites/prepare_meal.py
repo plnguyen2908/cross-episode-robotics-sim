@@ -26,5 +26,5 @@ class PrepareAndServeMeal(HouseholdCompositeTask):
                + fixture('open_door', 'microwave')
                + transfer('food_container_01', 'dining_table')
                + fixture('close_door', 'microwave'))
-        return route_plan(self.config, (start + retrieve + end if self.procedure == 'heat_while_retrieving'
+        return route_plan(self.config, self.planned(start + retrieve + end if self.procedure == 'heat_while_retrieving'
                 else retrieve + start + end))

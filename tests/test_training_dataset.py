@@ -7,6 +7,14 @@ from cross_episode_sim.generation.sampled_house import resolve_route
 from cross_episode_sim.tasks.composites.room_route import route_plan
 
 
+def test_fine_tuning_alias_preserves_saved_scene_and_seed():
+    from cross_episode_sim.generation.dataset_naming import split_metadata
+    for task in TASKS:
+        assert episode_config('fine_tuning', task, 7, 123) == episode_config('train', task, 7, 123)
+    assert split_metadata('fine_tuning') == dict(set_name='fine-tuning set', stage='fine-tuning stage')
+    assert split_metadata('test_two_rooms')['stage'] == 'evaluation stage'
+
+
 def test_two_room_closed_route_uses_physical_open_calls():
     layout = sample_two_room_layout(7, [-3, -2, 3, 3])
     assert [r['room_type'] for r in layout['rooms']] == ['kitchen', 'dining']
@@ -74,6 +82,46 @@ def test_unbounded_attempt_seeds_do_not_cross_task_or_split_domains():
     assert episode_config('train', 'set_table', 30, 123)['dataset_sampling']['master_seed'] == 153
 
 
+@pytest.mark.parametrize('task', list(TASKS))
+def test_recovered_episode_counts_on_every_resume_without_rewriting_history(tmp_path, monkeypatch, task):
+    c = episode_config('train', task, 0, 123)
+    batch = tmp_path/'batches'/'round_continuous'
+    folder = batch/c['episode_id']; folder.mkdir(parents=True)
+    calls = [dict(skill='place', success=False, planner_rebuilt_after_rollback=True),
+             dict(skill='navigate', success=True), dict(skill='place', success=True)]
+    report = dict(success=True, calls_completed=True, calls=calls,
+                  goal_evidence={key: True for key in c['goal_keys']}, video='composite.mp4')
+    for name, data in [('report.json', report), ('skill_calls.json', calls),
+                       ('asset_selection.json', {'selected': {'pot_01': 'Pot_19'}}),
+                       ('initial_snapshot.json', {'objects': {'pot_01': {'category': 'pot'}}})]:
+        (folder/name).write_text(json.dumps(data))
+    (batch/'batch_configs.json').write_text(json.dumps([c]))
+    (folder/'composite.mp4').write_bytes(b'video')
+    (folder/'house_overview.png').write_bytes(b'image')
+    monkeypatch.setattr('subprocess.check_output', lambda *a, **k: '400.0')
+    for _ in range(2):
+        summary = summarize(tmp_path)
+        assert summary['per_task_seconds'][task] == 400
+        assert all(seconds == 0 for other, seconds in summary['per_task_seconds'].items() if other != task)
+        assert len(summary['episodes']) == 1
+        assert json.loads((folder/'skill_calls.json').read_text()) == calls
+    report['success'] = False
+    (folder/'report.json').write_text(json.dumps(report))
+    assert summarize(tmp_path)['successful_seconds'] == 0
+
+
+@pytest.mark.parametrize('change', [
+    {'calls_completed': False}, {'calls_completed': None},
+    {'goal_evidence': {'goal': False}}, {'goal_evidence': {}}, {'calls': []},
+])
+def test_recovery_requires_completed_recipe_and_successful_goal(change):
+    from cross_episode_sim.generation.training_dataset import completed_skill_history
+    calls = [dict(success=False), dict(success=True)]
+    report = dict(success=True, calls_completed=True, calls=calls, goal_evidence={'goal': True})
+    report.update(change)
+    assert not completed_skill_history(report, calls)
+
+
 def test_queue_fills_eight_slots_with_five_tasks_and_resumes_ids(tmp_path):
     from cross_episode_sim.generation.training_dataset import queue_configs
     first = queue_configs('train',list(TASKS),8,123,tmp_path)
@@ -117,6 +165,7 @@ def test_per_task_manifests_exclude_other_tasks_and_rebase_paths(tmp_path):
     dest=tmp_path/'tasks/set_table/train'
     doc=json.loads((dest/'manifest.json').read_text())
     assert doc['target_seconds']==3600 and doc['complete']
+    assert doc['set_name']=='fine-tuning set' and doc['stage']=='fine-tuning stage'
     assert [r['id'] for r in doc['episodes']]==['set_table']
     assert (dest/doc['episodes'][0]['video']).resolve()==(root/'batches/set_table/video').resolve()
     assert json.loads((tmp_path/'tasks/warm_two_pots/train/objects.json').read_text())==[]

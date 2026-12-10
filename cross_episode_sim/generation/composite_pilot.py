@@ -19,10 +19,10 @@ from pathlib import Path
 
 TASKS = {
     'set_table': dict(
-        instruction='Set the dining table for three people. Give each place setting one bowl and one cup. Leave extra items where they are.',
+        instruction='Set the dining table for three people. Give each place setting one bowl and one cup. Do not put other items on the dining table.',
         objects={'bowl': 3, 'cup': 3},
         procedures=['by_place_setting', 'by_object_category'],
-        goal_keys=['three_complete_settings', 'extras_unchanged', 'empty_hand'],
+        goal_keys=['three_complete_settings', 'no_wrong_table_items', 'empty_hand'],
         requirements=['multi_object_transfer', 'setting_regions']),
     'clear_and_store': dict(
         instruction='Clear the bowls and cups from the dining table. Put the bowls in the kitchen cabinet and the cups in the drawer. Leave both storage compartments closed.',
@@ -37,10 +37,10 @@ TASKS = {
         goal_keys=['food_heated_long_enough', 'all_meal_items_served', 'microwave_off', 'microwave_closed', 'fridge_closed', 'empty_hand'],
         requirements=['multi_object_transfer', 'fridge_retrieval', 'microwave_loading', 'microwave_controls', 'private_duration_tracking']),
     'unpack_and_sort_groceries': dict(
-        instruction='Put all packaged drinks in the purple basket and all packaged snacks in the orange basket. Leave both baskets in their initial locations. Leave unrelated objects where they are.',
+        instruction='Put all packaged drinks in the purple basket and all packaged snacks in the orange basket. Do not put other items in either basket.',
         objects={'drink_bottle': 2, 'snack_box': 2, 'basket': 2},
         procedures=['drinks_first', 'snacks_first'],
-        goal_keys=['drinks_in_purple_basket', 'snacks_in_orange_basket', 'baskets_unchanged', 'unrelated_unchanged', 'empty_hand'],
+        goal_keys=['drinks_in_purple_basket', 'snacks_in_orange_basket', 'no_wrong_basket_items', 'empty_hand'],
         requirements=['multi_object_transfer', 'basket_containment']),
     'warm_two_pots': dict(
         instruction='Warm both cookware items on separate stove burners for at least 30 seconds each. Finish with both burners off and both items remaining on the stove.',
@@ -161,7 +161,8 @@ def validate_config(c):
     if c['task'] not in TASKS or c['variant'] not in (*VARIANTS,'sampled'):
         raise ValueError('Unknown task or variant')
     d = TASKS[c['task']]
-    if c['procedure'] not in d['procedures'] or c['goal_keys'] != d['goal_keys']:
+    from .task_revisions import goal_keys
+    if c['procedure'] not in d['procedures'] or c['goal_keys'] != goal_keys(c, d['goal_keys']):
         raise ValueError('Task procedure/goal contract changed')
     if c['requirements'] != d['requirements']:
         raise ValueError('Task requirements cannot be removed')

@@ -210,7 +210,17 @@ class SharedFixtureSkills:
                 def pre(target, kind=kind):
                     return dict(empty_hand=self.env.held() is None,
                         correct_fixture=self.env.fixture_bindings.get(target,{}).get('kind')==kind)
-                result[name] = SkillBinding(BoundSkill(c,name,execute,verify),'',{},pre)
+                # Drawers: one slower retry from the restored checkpoint when the
+                # sped-up handle approach cannot be tracked (kitchen layout 1's deep
+                # cup drawer: 1.55 cm TCP error, no contact; 2026-11-16). Validated
+                # on a replay; on by default, CES_DRAWER_BACKOFF=0 disables.
+                import os
+                if noun == 'drawer' and os.environ.get('CES_DRAWER_BACKOFF', '1') != '0':
+                    from cross_episode_sim.skills.motion_backoff import MotionBackoffSkill
+                    skill = MotionBackoffSkill(c, name, execute, verify)
+                else:
+                    skill = BoundSkill(c, name, execute, verify)
+                result[name] = SkillBinding(skill,'',{},pre)
         if 'stove-knob' in kinds:
             result['rotate_knob'] = SkillBinding(BoundSkill(c,'rotate_knob',self.articulate,self.satisfied),'',{},
                 lambda target,state:dict(empty_hand=self.env.held() is None,

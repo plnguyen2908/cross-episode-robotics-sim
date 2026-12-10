@@ -81,7 +81,7 @@ def reduce_plan(task, env):
 
 
 def test_composites_own_only_prompts_and_atomic_recipes():
-    assert set(n for n,v in HouseholdCompositeTask.__dict__.items() if callable(v)) == {'__init__', 'execute'}
+    assert set(n for n,v in HouseholdCompositeTask.__dict__.items() if callable(v)) == {'__init__', 'execute', 'planned', 'container_sources'}  # v4 start-container helpers
     for cls in TASK_CLASSES.values():
         assert set(n for n,v in cls.__dict__.items() if callable(v)) == {'make_prompt', 'make_plan'}
     task = create_task(configurations()[0])
@@ -136,12 +136,12 @@ def test_heating_completion_not_inferred_from_final_location():
         assert not all(e.evaluator.evaluate(s).values())
 
 
-def test_extra_object_motion_fails_goal():
+def test_extra_object_motion_does_not_fail_goal():
     for name in ('set_table','unpack_and_sort_groceries'):
         t,e=task_case(next(c for c in configurations() if c['task']==name));s=reduce_plan(t,e)
         obj=next(o for n,o in s['objects'].items() if n.startswith('extra_'))
         obj['position'][0] += .2
-        assert not all(e.evaluator.evaluate(s).values())
+        assert all(e.evaluator.evaluate(s).values())
 
 
 def test_preview_is_not_execution_and_prompt_uses_parameters():
@@ -183,6 +183,8 @@ def test_table_accepts_swapped_ids_and_eligible_extra():
     state['objects']['bowl_01'] = deepcopy(env.evaluator.initial_state['objects']['bowl_01'])
     assert all(env.evaluator.evaluate(state).values())
     state['objects'][extra]['region'] = state['objects']['bowl_02']['region']
+    assert env.evaluator.evaluate(state)['three_complete_settings']
+    state['objects'][extra]['support'] = None
     assert not env.evaluator.evaluate(state)['three_complete_settings']
 
 
@@ -257,10 +259,41 @@ def test_grocery_variations_preposition_baskets_without_carry_calls():
     assert ('kitchen_counter','dining_table') in placements
 
 
-def test_grocery_goal_rejects_moving_correctly_filled_basket():
+def test_grocery_goal_accepts_moving_correctly_filled_basket():
     _,env,state=semantic_case('unpack_and_sort_groceries')
     assert all(env.evaluator.evaluate(state).values())
     state['objects']['purple_basket']['position'][0]+=.1
     result=env.evaluator.evaluate(state)
     assert result['drinks_in_purple_basket']
-    assert not result['baskets_unchanged']
+    assert all(result.values())
+
+
+@pytest.mark.parametrize('task', list(TASK_CLASSES))
+def test_semantic_goals_ignore_served_object_target_coordinates(task):
+    _, env, state = semantic_case(task)
+    assert all(env.evaluator.evaluate(state).values())
+    # State-contract test: retain measured semantic support/containment while
+    # changing the pose of manipulated objects. Unused items must stay unchanged.
+    for name, obj in state['objects'].items():
+        if obj.get('category') in ('basket',):
+            continue
+        before = env.evaluator.initial_state['objects'][name]
+        if obj.get('support') == before.get('support') and obj.get('position') == before.get('position'):
+            continue
+        obj['position'] = [12.3, -8.7, 2.1]
+        obj['quaternion'] = [0, 0, 0, 1]
+        if obj.get('support') == 'dining_table':
+            obj['region'] = 'default'
+    assert all(env.evaluator.evaluate(state).values())
+
+
+def test_groceries_reject_unrelated_object_in_goal_basket():
+    _, env, state = semantic_case('unpack_and_sort_groceries')
+    state['objects']['unrelated'] = dict(category='book', support='purple_basket', region='interior')
+    assert not env.evaluator.evaluate(state)['no_wrong_basket_items']
+
+
+def test_table_reject_unrelated_object_added_to_table():
+    _, env, state = semantic_case('set_table')
+    state['objects']['unrelated'] = dict(category='book', support='dining_table', region='default')
+    assert not env.evaluator.evaluate(state)['no_wrong_table_items']

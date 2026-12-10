@@ -21,6 +21,7 @@ def main():
     p.add_argument('--seed',type=int,default=0)
     p.add_argument('--reference-trace',type=Path,help='Successful native absolute replay control_trace.npz for offline deltas')
     p.add_argument('--no-render',action='store_true')
+    p.add_argument('--global-ik-attempts',type=int,default=0,help='Experimental whole-arm seed search; default disabled pending physical qualification')
     p.add_argument('--action-space',choices=['absolute_joint_position','joint_delta','joint_target_delta','joint_target_velocity','eef_pose'],default='absolute_joint_position')
     p.add_argument('--seconds',type=float,help='Truncated wiring check only; not task qualification')
     p.add_argument('--render-only',action='store_true')
@@ -45,7 +46,8 @@ def main():
     if args.action_space=='eef_pose':
         from cross_episode_sim.finetuning.molmospaces_eef import MolmoSpacesPoseController
         controller_class=MolmoSpacesPoseController
-    controller=controller_class(m,d,configuration=args.controller_config,action_space=args.action_space,native_action_noise=args.native_action_noise,dt=float(m.opt.timestep))
+    extra={'global_ik_attempts':args.global_ik_attempts} if args.action_space=='eef_pose' else {}
+    controller=controller_class(m,d,configuration=args.controller_config,action_space=args.action_space,native_action_noise=args.native_action_noise,dt=float(m.opt.timestep),**extra)
     scorer=CompositeReplayScorer(m,d,args.source);fixtures=ReplayFixtures(m,d)
     with np.load(recording/'actions.npz') as raw:
         times=raw['time'];commands=raw['ctrl'];expected=raw['qpos'];stages=raw['stage']
@@ -133,6 +135,8 @@ def main():
         result.update(ik_backend='molmo_spaces.kinematics.mujoco_kinematics.MlSpacesKinematics',
                       ik_seed_reference=controller.seed_reference,
                       ik_calls=controller.ik_calls,ik_retries=controller.ik_retries,
+                      ik_global_retries=controller.ik_global_retries,
+                      global_ik_attempts=controller.global_ik_attempts,
                       max_joint_target_step=controller.max_joint_step,
                       max_target_from_measured=controller.max_measured_target_step,
                       max_pose_matrix_error=controller.max_pose_error)

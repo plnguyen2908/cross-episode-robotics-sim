@@ -50,9 +50,8 @@ class TableReorder(TableTransfer):
                 if actions is not None else self.navigate(goal, carrying, face=face))
 
     def _refresh_room_door_maps(self):
-        signature = tuple((self.model.joint(i).name, round(float(self.data.qpos[self.model.jnt_qposadr[i]]), 3))
-                          for i in range(self.model.njnt)
-                          if (self.model.joint(i).name or '').startswith('room_door_'))
+        from cross_episode_sim.navigation.fixture_state import fixture_signature
+        signature = fixture_signature(self.model, self.data)
         if signature != getattr(self, '_room_door_signature', None):
             for name in ('_semantic_layers', '_physics_safe_occupancy', '_physics_safe_map',
                          '_physics_nav_tree', '_local_nav_tree'):
@@ -186,7 +185,7 @@ class TableReorder(TableTransfer):
         cache = path.with_name(path.stem + ('_rby1_physics_reach_map_v3.png' if self.profile.name == 'rby1m' else f'_{self.profile.name}_physics_reach_map_v3.png'))
         if doors:
             digest = hashlib.sha256(repr(doors).encode()).hexdigest()[:12]
-            cache = cache.with_stem(cache.stem + '_room_doors_v1_' + digest)
+            cache = cache.with_stem(cache.stem + '_room_doors_v2_' + digest)
         if cache.is_file():
             return ProcTHORMap.load(str(cache), agent_radius=None)
         from types import SimpleNamespace
@@ -416,12 +415,17 @@ class TableReorder(TableTransfer):
         route = getattr(self, '_accepted_route', None)
         if route is not None:
             del self._accepted_route
-            return route
+            from cross_episode_sim.navigation.route_cache import matches_goal
+            if matches_goal(route, goal, face):
+                return route
+            self.record(route_cache_discarded='requested destination or heading changed',
+                        requested_goal_xy=np.asarray(goal)[:2].tolist(), requested_face=face)
         from cross_episode_sim.navigation.planners import (
             plan_same_room_route, plan_cross_room_route)
         initial = self.data.qpos.copy()
         start = self.base_pose()
         probe = mujoco.MjData(self.model)
+        self._route_probe = probe  # read only by opt-in diagnostics
         base = [self.model.jnt_qposadr[self.model.joint(NS+n).id] for n in ('base_x','base_y','base_theta')]
         address = self.model.jnt_qposadr[self.model.joint(self.object_joint).id]
         original_position = initial[address:address+3].copy()
@@ -471,7 +475,14 @@ class TableReorder(TableTransfer):
                 self.args.scene_xml, reach_map, start, final, clear,
                 path_clear=(blended_clear if getattr(self.args, 'base_motion', 'blended') == 'blended'
                             else None))
-        except RuntimeError:
+        except RuntimeError as direct_error:
+            predock = self.plan_predock_route(reach_map, start, final, clear) if carrying else None
+            if predock is not None:
+                path, metrics = predock
+                self._cross_room_requires_blended = False
+                self._pickup_pre_nav_undock = metrics.get('reverse_undock_m', 0.)
+                self.record(**metrics)
+                return path
             from cross_episode_sim.navigation.planners import plan_cross_room_escape
             forward_only = getattr(self.args, 'base_motion', 'blended') != 'blended'
             path, metrics = plan_cross_room_escape(
@@ -481,6 +492,67 @@ class TableReorder(TableTransfer):
         self._pickup_pre_nav_undock = metrics.get('reverse_undock_m', 0.)
         self.record(**metrics)
         return path
+
+    def plan_predock_route(self, reach_map, start, final, clear):
+        """Loaded arrival: turn to the dock heading in open space, then drive straight in.
+
+        A carried object sweeps forward of the chassis, so turning in place at a
+        counter dock can clip the counter or basket even though the dock itself
+        is clear. Plan the cross-room route to a point `back` metres in front of
+        the dock, already facing the dock heading, then append a straight,
+        turn-free final segment. Every pose of both parts is swept-checked with
+        the same probe; nothing is relaxed. Opt-in: CES_PREDOCK_APPROACH=1.
+        """
+        import os
+        if os.environ.get('CES_PREDOCK_APPROACH') != '1':
+            return None
+        from cross_episode_sim.navigation.planners import plan_cross_room_route, plan_cross_room_escape
+        facing = np.array([np.cos(final[2]), np.sin(final[2])])
+        for back in (.40, .60, .80):
+            pre = final.copy()
+            pre[:2] -= back*facing
+            samples = np.linspace(0., 1., int(np.ceil(back/.025))+1)
+            debug = os.environ.get('CES_DEBUG_ESCAPE') == '1'
+            if not all(clear(pre + u*(final-pre)) for u in samples):
+                if debug:
+                    bad = next(u for u in samples if not clear(pre + u*(final-pre)))
+                    probe = self._route_probe
+                    m = self.model
+                    def who(g):
+                        b = m.geom_bodyid[g]
+                        return (m.geom(g).name or m.body(b).name or f'#{g}')
+                    def mover(g):
+                        b = m.geom_bodyid[g]
+                        return m.body(b).name.startswith(NS) or b in self.bread_bids
+                    def plane(g):
+                        return m.geom_type[g] == mujoco.mjtGeom.mjGEOM_PLANE
+                    names = sorted({(who(c.geom1), who(c.geom2), round(float(c.dist), 4))
+                                    for c in probe.contact[:probe.ncon]
+                                    if c.dist < .001 and mover(c.geom1) != mover(c.geom2)
+                                    and not plane(c.geom1) and not plane(c.geom2)}, key=lambda x: x[2])
+                    names.append(('self_penetration', round(float(self.robot_self_penetration(probe)), 4)))
+                    print(f'[predock-debug] dock {np.round(final,2).tolist()} back={back}: straight approach '
+                          f'blocked {back*(1-bad):.2f} m before dock; contacts {names[:6]}', flush=True)
+                continue
+            for planner_call in ('direct', 'escape'):
+                try:
+                    if planner_call == 'direct':
+                        path, metrics = plan_cross_room_route(self.args.scene_xml, reach_map, start, pre, clear)
+                    else:
+                        path, metrics = plan_cross_room_escape(
+                            self.args.scene_xml, reach_map, start, pre, clear, self.nav_map_filter(pre[:2]),
+                            allow_lateral=getattr(self.args, 'base_motion', 'blended') == 'blended')
+                except RuntimeError as exc:
+                    if debug:
+                        print(f'[predock-debug] dock {np.round(final,2).tolist()} back={back} {planner_call}: {exc}', flush=True)
+                    continue
+                if debug:
+                    print(f'[predock-debug] dock {np.round(final,2).tolist()} back={back} {planner_call}: ACCEPTED', flush=True)
+                path = [*path, final.copy()]
+                metrics.update(predock_back_m=back, predock_route=planner_call,
+                               route_method=metrics.get('route_method', '')+' then straight loaded dock approach')
+                return path, metrics
+        return None
 
     def navigation_undock(self):
         # Manipulation stances may have furniture directly behind the base.
@@ -934,6 +1006,202 @@ class TableReorder(TableTransfer):
             return trajectory, arm_home
         raise RuntimeError(f'No collision-clear loaded carry plan: {rejected}')
 
+    def raised_destination_rim(self):
+        """Top of the raised destination receptacle's collision geometry (world z), or None."""
+        prefix = getattr(self, '_raised_destination_body', None)
+        if not prefix:
+            return None
+        m, d = self.model, self.data
+        def box(g):
+            rot = d.geom_xmat[g].reshape(3, 3)
+            centre = d.geom_xpos[g] + rot @ m.geom_aabb[g, :3]
+            half = np.abs(rot) @ m.geom_aabb[g, 3:]
+            return centre - half, centre + half
+        solid = [g for g in range(m.ngeom) if m.geom_contype[g] or m.geom_conaffinity[g]]
+        own = [g for g in solid if (m.body(m.geom_bodyid[g]).name or '').startswith(prefix)]
+        if not own:
+            return None
+        lows, highs = zip(*(box(g) for g in own))
+        lo, hi = np.min(lows, 0), np.max(highs, 0)
+        top = float(hi[2])
+        # Anything already standing in the receptacle (e.g. a placed bottle)
+        # rises above the rim: clear the highest geometry inside its footprint.
+        payload = getattr(self, 'bread_bids', set())
+        # Judge whole objects (all geoms of a root body): a bottle standing in
+        # the basket has upper geoms that start above the rim.
+        objects = {}
+        for g in solid:
+            body = m.geom_bodyid[g]
+            if (m.body(body).name or '').startswith(NS) or body in payload or g in own:
+                continue
+            objects.setdefault(int(m.body_rootid[body]), []).append(g)
+        for geoms in objects.values():
+            boxes = [box(g) for g in geoms]
+            olo = np.min([b[0] for b in boxes], 0); ohi = np.max([b[1] for b in boxes], 0)
+            centre = (olo + ohi) / 2
+            if (lo[0]-.01 <= centre[0] <= hi[0]+.01 and lo[1]-.01 <= centre[1] <= hi[1]+.01
+                    and lo[2]-.01 <= olo[2] <= hi[2] and ohi[2] < lo[2]+.6):
+                top = max(top, float(ohi[2]))
+        return top
+
+    def raise_payload_above(self, rim, margin=.03):
+        """Lift the held object straight up until its bottom clears `rim` by `margin`.
+
+        Local IK keeps the current arm branch; the path is checked with the same
+        loaded-tuck collision check as every carry posture change.
+        """
+        from cross_episode_sim.tasks.breakfast.scene import bounds
+        low, _ = bounds(self.model, self.data, self.object_name)
+        lift = float(rim + margin - low[2])
+        self.record(basket_staging_rim_z=rim, basket_staging_payload_bottom_z=float(low[2]),
+                    basket_staging_lift_m=max(lift, 0.))
+        if lift <= 0:
+            return 0.
+        # The base just moved to the staging pose: rebuild the loaded arm planner
+        # so its world and base frame match the live state (as after a retreat).
+        self.rebuild_loaded_planner()
+        names = list(self.planner.names)
+        current = np.array([float(self.data.joint(NS + n).qpos[0]) for n in names])
+        heading = self.base_pose()[2]
+        forward = np.array([np.cos(heading), np.sin(heading), 0.])
+        trajectory, errors = None, []
+        # Straight up first; then up-and-forward (toward the receptacle), where an
+        # extended arm can reach higher. Local IK keeps the branch; otherwise the
+        # global collision-aware pose plan is used. Both are tuck-path checked.
+        lateral = np.array([-forward[1], forward[0], 0.])
+        variants = [(reach, None, 0.) for reach in (0., .10, .20)]
+        variants += [(reach, axis, angle) for reach in (.10, 0., .20)
+                     for axis, angle in (('z', 30), ('z', -30), ('z', 60), ('z', -60),
+                                         ('lateral', 20), ('lateral', -20))]
+        for reach, axis, angle in variants:
+            pose = self.tcp().copy()
+            pose[:3, 3] += lift*np.array([0., 0., 1.]) + reach*forward
+            if axis is not None:
+                rotvec = np.radians(angle)*(np.array([0., 0., 1.]) if axis == 'z' else lateral)
+                pose[:3, :3] = Rotation.from_rotvec(rotvec).as_matrix() @ pose[:3, :3]
+            try:
+                try:
+                    q = self.nearby_ik(pose, current, trust_radius=.8, preserve_self_clearance=True)
+                    candidate = self.planner.plan_joints(current.tolist(), list(q))
+                except RuntimeError:
+                    goal = list(pose[:3, 3]-[0, 0, self.embodiment.planner_tool_offset()]) + list(
+                        Rotation.from_matrix(pose[:3, :3]).as_quat(scalar_first=True))
+                    candidate = self.planner.plan(current.tolist(), goal)
+                self.check_loaded_tuck_path(candidate)
+            except RuntimeError as exc:
+                text = str(exc)
+                status = text[text.find('status='):][:90] if 'status=' in text else text[:90]
+                errors.append(f'reach {reach} {axis} {angle}: {status}'); continue
+            trajectory = candidate
+            self.record(basket_staging_forward_reach_m=reach, basket_staging_rotation=[axis, angle])
+            break
+        if trajectory is None:
+            # Pose planning with an attached payload can return no result. Search
+            # joint space instead: nudge arm joints, compute the rigidly carried
+            # payload's new bottom by forward kinematics, keep postures that clear
+            # the rim, then plan/check them exactly like a loaded tuck.
+            import itertools
+            m = self.model
+            probe = mujoco.MjData(m)
+            site = NS + self.profile.tcp_site
+            tcp_now = self.tcp()
+            vertices = (self.loaded_payload_vertices() if hasattr(self, 'loaded_payload_vertices')
+                        else self.bread_vertices())
+            local = (np.c_[vertices, np.ones(len(vertices))] @ np.linalg.inv(tcp_now).T)[:, :3]
+            addresses = [m.jnt_qposadr[m.joint(NS+n).id] for n in names]
+            arm = [i for i, n in enumerate(names) if n in self.profile.arm_joints]
+            deltas = (-.6, -.45, -.3, -.15, .15, .3, .45, .6)
+            options = [{i: d} for i in arm[:5] for d in deltas]
+            options += [{i: a, j: b} for i, j in itertools.combinations(arm[:5], 2) for a in deltas for b in deltas]
+            scored = []
+            for change in options:
+                target = current.copy()
+                for i, d in change.items():
+                    target[i] += d
+                probe.qpos[:] = self.data.qpos
+                probe.qpos[addresses] = target
+                mujoco.mj_kinematics(m, probe)
+                pose = np.eye(4)
+                pose[:3, :3] = probe.site(site).xmat.reshape(3, 3); pose[:3, 3] = probe.site(site).xpos
+                bottom = float((np.c_[local, np.ones(len(local))] @ pose.T)[:, 2].min())
+                if bottom >= rim + margin:
+                    scored.append((float(np.abs(target-current).sum()), target, bottom))
+            for _, target, bottom in sorted(scored, key=lambda s: s[0])[:25]:
+                try:
+                    if self.planner.self_clearance(target.tolist()) < .001:
+                        continue
+                    candidate = self.planner.plan_joints(current.tolist(), target.tolist())
+                    self.check_loaded_tuck_path(candidate)
+                except RuntimeError as exc:
+                    errors.append(f'joint search: {str(exc)[:60]}'); continue
+                trajectory = candidate
+                self.record(basket_staging_method='joint-space search', basket_staging_planned_bottom_z=bottom)
+                break
+        if trajectory is None:
+            raise RuntimeError(f'Cannot raise held object above destination rim: {errors[-6:]}')
+        self.stage = 'raise held object above destination rim'
+        from cross_episode_sim.control.smooth_action import joint_commands
+        slowdown = max(self.args.motion_slowdown, 8.0)
+        dt = np.ceil(self.planner.dt * slowdown / self.model.opt.timestep) * self.model.opt.timestep
+        commands, durations = joint_commands(self, trajectory, dt, contact=bool(getattr(self, 'holding_loaf', False)),
+                                             start=current)
+        for command, sample_dt in zip(commands, durations):
+            self.data.ctrl[self.arm_aids] = self.bounded_arm_command(command)
+            self.tick(float(sample_dt))
+        settle_arm(self, .4)
+        if self.navigation_penetration(self.data, True) > .001:
+            raise RuntimeError('Physical collision while raising held object above destination rim')
+        measured = float(bounds(self.model, self.data, self.object_name)[0][2])
+        self.record(basket_staging_measured_bottom_z=measured)
+        if measured < rim + .01:
+            raise RuntimeError(f'Held object not above destination rim after raise: bottom {measured:.3f} m, rim {rim:.3f} m')
+        return lift
+
+    def creep_loaded_to(self, target):
+        """Translate the base (fixed heading, arm held) to `target`, every 5 mm swept-checked."""
+        start = self.base_pose().copy()
+        target = np.asarray(target, dtype=float)
+        shift = np.array([*(target[:2]-start[:2]), 0.])
+        distance = float(np.linalg.norm(shift[:2]))
+        base_addresses = [self.model.jnt_qposadr[self.model.joint(NS+n).id]
+                          for n in self.profile.base_joints[:2]]
+        address = self.model.jnt_qposadr[self.model.joint(self.object_joint).id]
+        probe = mujoco.MjData(self.model)
+        for fraction in np.linspace(0., 1., max(2, int(np.ceil(distance/.005))+1)):
+            probe.qpos[:] = self.data.qpos
+            probe.qpos[base_addresses] += fraction*shift[:2]
+            probe.qpos[address:address+3] += fraction*shift
+            forward_collision(self.model, probe)
+            if self.navigation_penetration(probe, True) > 0 or self.robot_self_penetration(probe) > .0005:
+                m = self.model
+                def who(g):
+                    return m.geom(g).name or m.body(m.geom_bodyid[g]).name or f'#{g}'
+                def mover(g):
+                    b = m.geom_bodyid[g]
+                    return m.body(b).name.startswith(NS) or b in self.bread_bids
+                pairs = sorted({(who(c.geom1), who(c.geom2), round(float(c.dist), 4),
+                                 int(m.geom_contype[c.geom1]), int(m.geom_contype[c.geom2]))
+                                for c in probe.contact[:probe.ncon]
+                                if c.dist < .001 and mover(c.geom1) != mover(c.geom2)}, key=lambda x: x[2])[:4]
+                self.record(basket_staging_blocking_contacts=[list(x) for x in pairs])
+                raise RuntimeError(f'No swept-clear raised approach: blocked {fraction*distance:.2f} m in; {pairs}')
+        self.stage = 'approach destination with held object raised'
+        duration = max(3., 1.875*distance/.08)
+        end = np.array([target[0], target[1], start[2]])
+        for u in np.linspace(0., 1., int(np.ceil(duration/.04))+1)[1:]:
+            blend = 10*u**3 - 15*u**4 + 6*u**5
+            command = start + blend*(end-start)
+            for axis, value in zip(('x', 'y', 'theta'), command):
+                self.data.actuator(NS+f'base_{axis}_act').ctrl[0] = value
+            self.tick(.04)
+            if self.navigation_penetration(self.data, True) > .001:
+                raise RuntimeError('Physical collision during raised approach')
+        error = float(np.linalg.norm(self.base_pose()[:2]-end[:2]))
+        self.record(basket_staging_approach_m=distance, basket_staging_endpoint_error_m=error)
+        if error > .02:
+            raise RuntimeError('Base did not track raised approach')
+        self._public_navigation_goal = (end[:2].tolist(), float(end[2]))
+
     def loaded_retreat_clear(self, distance):
         """Sweep the current extended arm and held object along a straight reverse."""
         start = self.base_pose().copy()
@@ -983,6 +1251,56 @@ class TableReorder(TableTransfer):
         self.rebuild_loaded_planner()
         return True
 
+    def lift_loaded_clear(self):
+        """Lift the held object straight up (local IK); contact may only shrink."""
+        names = list(self.planner.names)
+        current = np.array([float(self.data.joint(NS + n).qpos[0]) for n in names])
+        addresses = [self.model.jnt_qposadr[self.model.joint(NS+n).id] for n in names]
+        obj = self.model.jnt_qposadr[self.model.joint(self.object_joint).id]
+        relative = np.linalg.inv(self.tcp()) @ self.bread_pose()
+        probe = mujoco.MjData(self.model)
+        def depth(q):
+            probe.qpos[:] = self.data.qpos
+            probe.qpos[addresses] = q
+            mujoco.mj_kinematics(self.model, probe)
+            site = probe.site(NS+self.profile.tcp_site)
+            tcp = np.eye(4); tcp[:3, :3], tcp[:3, 3] = site.xmat.reshape(3, 3), site.xpos
+            payload = tcp @ relative
+            probe.qpos[obj:obj+3] = payload[:3, 3]
+            probe.qpos[obj+3:obj+7] = Rotation.from_matrix(payload[:3, :3]).as_quat(scalar_first=True)
+            forward_collision(self.model, probe)
+            return float(self.navigation_penetration(probe, True)), float(self.robot_self_penetration(probe))
+        start, _ = depth(current)
+        self.record(loaded_lift_start_penetration_m=start)
+        for dz in (.05, .10, .15):
+            pose = self.tcp().copy(); pose[2, 3] += dz
+            try:
+                q = np.asarray(self.nearby_ik(pose, current, trust_radius=.8, preserve_self_clearance=True))
+                path = np.linspace(current, q, max(2, int(np.ceil(np.max(np.abs(q-current))/.005)))+1)[1:]
+                for i, sample in enumerate(path):
+                    world, own = depth(sample)
+                    if world > start + .0005 or own > .0005:
+                        raise RuntimeError(f'Loaded lift deepens contact: {world:.4f} m at sample {i}')
+                if depth(path[-1])[0] > .001:
+                    raise RuntimeError('Loaded lift ends in contact')
+            except RuntimeError as exc:
+                self.record(loaded_lift_rejected=dict(dz=dz, error=str(exc)[:120]))
+                continue
+            self.stage = 'lift held object clear before loaded tuck'
+            from cross_episode_sim.control.smooth_action import joint_commands
+            slowdown = max(self.args.motion_slowdown, 8.0)
+            dt = np.ceil(self.planner.dt * slowdown / self.model.opt.timestep) * self.model.opt.timestep
+            commands, durations = joint_commands(self, path, dt, contact=True, start=current)
+            for command, sample_dt in zip(commands, durations):
+                self.data.ctrl[self.arm_aids] = self.bounded_arm_command(command)
+                self.tick(float(sample_dt))
+            settle_arm(self, .4)
+            if len(self.contacts()) < 2:
+                raise RuntimeError('Lost grasp while lifting held object clear')
+            self.record(loaded_lift_m=dz)
+            return True
+        return False
+
     def tuck_loaded_for_navigation(self):
         """Plan and execute an embodiment carry pose for the measured payload."""
         names = list(self.planner.names)
@@ -999,12 +1317,31 @@ class TableReorder(TableTransfer):
             # successful lifted-arm grasp while creating clearance for cuRobo's
             # first tuck segment.
             self.record(loaded_tuck_direct_plan_failed=str(direct_error))
-            if not self.retreat_before_loaded_tuck(distances=(.12, .06)):
+            import os
+            # Validated 2026-11-16 (history set table #72: failed -> 20/20).
+            # On by default; CES_LOADED_TUCK_ESCAPE=0 restores the old behaviour.
+            escape = os.environ.get('CES_LOADED_TUCK_ESCAPE', '1') != '0'
+            retreated = self.retreat_before_loaded_tuck(distances=(.12, .06))
+            if not retreated and not escape:
                 raise direct_error
             names = list(self.planner.names)
             current = np.array([
                 float(self.data.joint(NS + name).qpos[0]) for name in names])
-            trajectory, arm_home = self.plan_loaded_tuck(current, names)
+            try:
+                if not retreated:
+                    raise direct_error
+                trajectory, arm_home = self.plan_loaded_tuck(current, names)
+            except RuntimeError as retreat_error:
+                # Opt-in: the held object/arm may start in slight contact with
+                # the pick fixture; lift straight out first (never deepening
+                # contact), then retry the unchanged loaded tuck plan.
+                if not escape or not self.lift_loaded_clear():
+                    raise retreat_error
+                self.rebuild_loaded_planner()
+                names = list(self.planner.names)
+                current = np.array([
+                    float(self.data.joint(NS + name).qpos[0]) for name in names])
+                trajectory, arm_home = self.plan_loaded_tuck(current, names)
         reference = np.linalg.inv(self.tcp()) @ self.bread_pose()
         self.stage = 'tuck held object into default travel configuration'
         # Use the same conservative rate for every loaded object; stability is
@@ -1263,6 +1600,51 @@ class TableReorder(TableTransfer):
             return
         raise RuntimeError(f'No alternate loaded docking route for placement: {rejected}')
 
+    def lift_empty_hand_clear(self):
+        """Lift the empty gripper straight up (local IK, native-mesh checked)."""
+        names = list(self.planner.names)
+        current = np.array([float(self.data.joint(NS + n).qpos[0]) for n in names])
+        addresses = [self.model.jnt_qposadr[self.model.joint(NS+n).id] for n in names]
+        probe = mujoco.MjData(self.model)
+        def depth(q):
+            probe.qpos[:] = self.data.qpos
+            probe.qpos[addresses] = q
+            forward_collision(self.model, probe)
+            return float(self.navigation_penetration(probe, False)), float(self.robot_self_penetration(probe))
+        start_depth, _ = depth(current)
+        self.record(empty_lift_start_penetration_m=start_depth)
+        for dz in (.08, .15, .22):
+            pose = self.tcp().copy()
+            pose[2, 3] += dz
+            try:
+                q = np.asarray(self.nearby_ik(pose, current, trust_radius=.8, preserve_self_clearance=True))
+                count = max(2, int(np.ceil(np.max(np.abs(q-current))/.005)))
+                path = np.linspace(current, q, count+1)[1:]
+                # Escape check: the released hand may already touch the
+                # receptacle wall. Contact may only shrink along the lift (never
+                # deeper than at the start + 0.5 mm) and must be fully clear at
+                # the end; self-contact keeps the runtime 0.5 mm limit.
+                for i, sample in enumerate(path):
+                    world, own = depth(sample)
+                    if world > start_depth + .0005 or own > .0005:
+                        raise RuntimeError(f'Lift deepens contact: {world:.4f} m at sample {i}')
+                if depth(path[-1])[0] > .0015:
+                    raise RuntimeError(f'Lift ends in contact: {depth(path[-1])[0]:.4f} m')
+            except RuntimeError as exc:
+                self.record(empty_lift_rejected=dict(dz=dz, error=str(exc)[:120]))
+                continue
+            self.stage = 'lift empty gripper out of receptacle before tuck'
+            from cross_episode_sim.control.smooth_action import joint_commands
+            dt = np.ceil(self.planner.dt * self.args.motion_slowdown / self.model.opt.timestep) * self.model.opt.timestep
+            commands, durations = joint_commands(self, path, dt, contact=False, start=current)
+            for command, sample_dt in zip(commands, durations):
+                self.data.ctrl[self.arm_aids] = self.bounded_arm_command(command)
+                self.tick(float(sample_dt))
+            settle_arm(self, .3)
+            self.record(empty_lift_m=dz)
+            return True
+        return False
+
     def tuck_after_placement(self):
         """Return the empty robot to travel posture, with one clearance retreat."""
         try:
@@ -1296,18 +1678,36 @@ class TableReorder(TableTransfer):
             # the final fold: put the empty gripper in the same reachable zone
             # used by ordinary front-facing manipulation.
             self.record(post_retreat_tuck_failed=str(exc))
+            import os
+            # Validated 2026-11-16 (groceries #26: failed -> 20/20). On by
+            # default; CES_BASKET_TUCK_ESCAPE=0 restores the old behaviour.
+            escape = os.environ.get('CES_BASKET_TUCK_ESCAPE', '1') != '0'
+            if escape and self.lift_empty_hand_clear():
+                try:
+                    self.tuck_arm()
+                    return
+                except RuntimeError as lifted_exc:
+                    self.record(post_lift_tuck_failed=str(lifted_exc))
             yaw = self.base_pose()[2]
             front = self.tcp().copy()
             forward = np.array([np.cos(yaw), np.sin(yaw)])
             right = np.array([np.sin(yaw), -np.cos(yaw)])
             front[:2, 3] = self.base_pose()[:2] + .45*forward + .22*right
             front[2, 3] = .85
-            self.move('move empty gripper to front before tuck', front)
             try:
-                self.tuck_arm()
-                return
-            except RuntimeError as final_exc:
-                self.record(post_front_pose_tuck_failed=str(final_exc))
+                self.move('move empty gripper to front before tuck', front)
+            except RuntimeError as move_exc:
+                # Without the escape this aborts, as before. With it (opt-in),
+                # continue to the bounded retreats below instead of aborting.
+                if not escape:
+                    raise
+                self.record(post_front_pose_move_failed=str(move_exc)[:200])
+            else:
+                try:
+                    self.tuck_arm()
+                    return
+                except RuntimeError as final_exc:
+                    self.record(post_front_pose_tuck_failed=str(final_exc))
             # The placement is already physically committed. Create additional
             # elbow clearance by backing the empty robot away in small bounded
             # increments, retrying the collision-aware tuck after each one.

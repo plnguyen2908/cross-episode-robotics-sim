@@ -36,6 +36,12 @@ history tool `agent_policy/history.stream_panel` serves it). Read depth with
 
 ## Datagen writes this format directly
 
+The v4 generator is on main (merged 2026-12-09 from the user's uncommitted datagen work):
+`scripts/generate_v4_all.sh` or `python -m cross_episode_sim.generation.fixed_layout_dataset_v4 --output DIR --split SPLIT`
+(protocol `configs/dataset_protocols/all_open_fixed_v4.yaml`; set `CES_DATAGEN_GPUS`, `CES_BAKED_DIR`, `ROBOCASA_DIR`,
+`MLSPACES_ASSETS_DIR`; python `/home/leos/.venvs/sim/bin/python`). Checked: a dev new-layout batch from main passed
+set table 16/16 and groceries 16/16 + 20/20 with baked visuals, 5 mm wrist near clip and only the streams (~345 MB/episode).
+
 `env/household.py` (composite datagen) writes no `composite.mp4`, `head_camera.mp4` or `model.mjb` any more.
 After a successful episode it renders the four streams + `onboard_streams.json` from its own running model and
 `action_recording/actions.npz` (`recording/onboard_streams.render_episode_streams`, the same writer the re-render

@@ -113,6 +113,7 @@ class GraspQualification(RoboCasaManipulation):
             lambda: len(self.finger_object_contact()['fingers']) >= 2
                     and payload_ready(self), label='pickup_closure', stable_seconds=.10)
         self.holding_loaf = True
+        self._careful_payload_body = None  # A new physical grasp gets its own qualification.
         self._drop_reference = (np.linalg.inv(self.tcp()) @ self.bread_pose())[:3, 3].copy()
         self._drop_seconds = 0.0
         self._pickup_cleared = False

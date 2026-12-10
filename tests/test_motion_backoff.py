@@ -79,3 +79,49 @@ def test_failed_basket_exit_retries_another_release_region_and_cleans_up():
         assert not hasattr(c,'_retry_placement_avoid')
     assert seen[0] is None
     np.testing.assert_array_equal(seen[1],np.eye(4))
+
+
+def test_drop_retry_changes_carry_strategy_and_restores_flags():
+    flags=('centered_carry_experiment','direct_carry_departure_experiment','retain_carry_posture_experiment')
+    c=SimpleNamespace(args=SimpleNamespace(),record=lambda **kw:None,**dict.fromkeys(flags,True))
+    attempts=[]
+    def execute():
+        attempts.append([getattr(c,k) for k in flags])
+        if len(attempts)==1:raise RuntimeError('Object dropped after clearing pickup support')
+        assert c._accepted_route is None
+        assert not any(attempts[-1])
+    skill=MotionBackoffSkill(c,'navigate',execute,lambda:True)
+    trials=skill.candidates()
+    with pytest.raises(RuntimeError):skill.execute_candidate(next(trials))
+    skill.execute_candidate(next(trials))
+    assert attempts==[[True]*3,[False]*3]
+    assert all(getattr(c,k) for k in flags)
+
+
+def test_carry_backoff_is_preserved_for_next_place_call():
+    c=SimpleNamespace(args=SimpleNamespace(smooth_action_profile='fast'),record=lambda **kw:None,
+                      object_name='box',holding_loaf=True)
+    nav=MotionBackoffSkill(c,'navigate',lambda:None,lambda:True)
+    nav.failed_placement=None
+    nav.execute_candidate(True)
+    assert c._careful_payload_body=='box' and c.args.smooth_action_profile=='fast'
+    observed=[]
+    place=MotionBackoffSkill(c,'place',lambda:observed.append(c.args.smooth_action_profile),lambda:True)
+    place.failed_placement=None
+    place.execute_candidate(False)
+    assert observed==['conservative'] and c.args.smooth_action_profile=='fast'
+    c.object_name='other'
+    place.execute_candidate(False)
+    assert observed[-1]=='fast'
+    c.object_name='box';c.holding_loaf=False
+    place.execute_candidate(False)
+    assert observed[-1]=='fast'  # Release ends the fragile-payload timing scope.
+
+
+def test_place_drop_enables_checkpoint_retry():
+    c=SimpleNamespace(args=SimpleNamespace(),record=lambda **kw:None)
+    def execute():raise RuntimeError('Object dropped after clearing pickup support')
+    skill=MotionBackoffSkill(c,'place',execute,lambda:True)
+    trials=skill.candidates()
+    with pytest.raises(RuntimeError):skill.execute_candidate(next(trials))
+    assert next(trials) is True

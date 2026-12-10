@@ -3,8 +3,28 @@ from pathlib import Path
 import mujoco
 import numpy as np
 import pytest
+import json
 
 SOURCE=Path('runs/train_test_v1/train/batches/round_0162/set_table_000162/action_recording')
+
+
+@pytest.mark.skipif(not SOURCE.exists(),reason='Requires local successful source')
+def test_global_native_ik_recovers_unseen_wrist_branch():
+    from cross_episode_sim.finetuning.molmospaces_eef import MolmoSpacesPoseController
+    case=json.loads((Path(__file__).parent/'fixtures/molmo_eef_global_seed.json').read_text())
+    m=mujoco.MjModel.from_binary_path(str(SOURCE/'model.mjb'));d=mujoco.MjData(m)
+    z=np.load(SOURCE/'initial_state.npz');mujoco.mj_setState(m,d,z['state'],int(z['state_type']))
+    mujoco.mj_forward(m,d)
+    controller=MolmoSpacesPoseController(m,d,global_ik_attempts=32)
+    # A measured-state fixture, not a future joint target supplied to IK.
+    controller.joints.robot_view.get_move_group('arm').joint_pos=np.asarray(case['measured_arm'])
+    mujoco.mj_forward(m,d)
+    before=d.qpos.copy();time=d.time
+    controller.step({'base':np.zeros(3),'eef_pose':np.asarray(case['pose']),'gripper':[0.]})
+    assert controller.ik_global_retries==32
+    assert controller.max_pose_error<1e-6
+    np.testing.assert_array_equal(d.qpos,before)
+    assert d.time==time
 
 
 @pytest.mark.skipif(not SOURCE.exists(),reason='Requires local successful source')

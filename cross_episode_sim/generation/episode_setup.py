@@ -32,6 +32,9 @@ def prepare_composite_episode(config, output, factory=None):
         resolved_config=deepcopy(config)
         route=getattr(env,'manifest',{}).get('resolved_route')
         if route is not None:resolved_config['resolved_route']=route
+        if config.get('dataset_protocol') in ('all_open_fixed_v3', 'all_open_fixed_v4'):
+            from .fixed_training_route import resolve_training_route
+            resolved_config.update(resolve_training_route(config, env.manifest, output))
         policy = create_task(resolved_config, output, interface=env.interface)
         return env, policy, evaluator, evidence
     except BaseException:

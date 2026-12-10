@@ -8,6 +8,9 @@ class MolmoSpacesPoseController:
     supported_action_spaces = ('eef_pose',)
 
     def __init__(self,model,data,**kwargs):
+        self.global_ik_attempts=kwargs.pop('global_ik_attempts',0)
+        if not isinstance(self.global_ik_attempts,int) or self.global_ik_attempts<0:
+            raise ValueError('global_ik_attempts must be a nonnegative integer')
         from molmo_spaces.configs.robot_configs import MobileFrankaRobotConfig
         from molmo_spaces.kinematics.mujoco_kinematics import MlSpacesKinematics
         if kwargs.pop('action_space','eef_pose') != 'eef_pose':
@@ -37,6 +40,8 @@ class MolmoSpacesPoseController:
         self.max_measured_target_step=0.
         self.seed_reference='measured'
         self._retry_rng=np.random.default_rng(0)  # Does not perturb native action-noise RNG.
+        self._global_retry_rng=np.random.default_rng(23)
+        self.ik_global_retries=0
 
     def _interior_seed(self, seed):
         """Bias only IK's redundant posture away from a nearby joint limit."""
@@ -135,6 +140,23 @@ class MolmoSpacesPoseController:
                 self.ik_retries+=1
                 solution=self.kinematics.ik('gripper',pose,['arm'],candidate,np.eye(4),
                     rel_to_base=True,eps=1e-7)
+            if solution is None:
+                # A local search can remain on a disconnected wrist/elbow
+                # branch. Last resort: native IK from bounded whole-arm seeds.
+                # Never use recorded future arm targets to select a seed.
+                best_distance=np.inf
+                for _ in range(self.global_ik_attempts):
+                    candidate={g:q.copy() for g,q in self.seed.items()}
+                    candidate['arm']=self._global_retry_rng.uniform(limits[:,0],limits[:,1])
+                    self.ik_retries+=1
+                    self.ik_global_retries+=1
+                    trial=self.kinematics.ik('gripper',pose,['arm'],candidate,np.eye(4),
+                        rel_to_base=True,eps=1e-7,max_iter=500,damping=1e-4,dt=.5)
+                    if trial is not None:
+                        distance=np.linalg.norm(trial['arm']-self.seed['arm'])
+                        if distance<best_distance:
+                            solution=trial
+                            best_distance=distance
             if solution is None:
                 self.ik_failure=dict(call=self.ik_calls,pose=pose.tolist(),seed={k:v.tolist() for k,v in self.seed.items()},last_iterate={k:v.tolist() for k,v in self.kinematics._robot_view.get_qpos_dict().items()})
                 raise RuntimeError(f'Native MolmoSpaces IK failed at solve {self.ik_calls}')

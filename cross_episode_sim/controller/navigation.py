@@ -1287,6 +1287,12 @@ class NavigationTransfer(DoorOperations, FridgeTransfer):
                     else:
                         max_heading_error = max(max_heading_error, angle)
                     if angle > self.args.max_heading_error:
+                        self.record(heading_check_failure=dict(
+                            previous_yaw=float(previous_yaw),
+                            actual_pose=[float(v) for v in actual],
+                            displacement_m=[float(v) for v in displacement],
+                            along_m=along, sideways_m=sideways, sample_dt=sample_dt,
+                            stage=self.stage))
                         raise RuntimeError(
                             f"Motion is {angle:.2f} degrees away from the chassis heading"
                         )

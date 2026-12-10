@@ -94,7 +94,8 @@ class BreakfastEpisode(CrossRoomManipulation):
         self.report.setdefault('qualification_protocol', {})['lift_m'] = .10
         self.args.lift_retreat = 0.
         self.args.lift_height = self._default_pickup_lift_height
-        for name in ('_edge_flat_rotation','_edge_pick_yaw','_edge_force_push','_edge_failed_poses'):
+        for name in ('_edge_flat_rotation','_edge_pick_yaw','_edge_force_push','_edge_failed_poses',
+                     '_placement_pick_yaw'):
             if hasattr(self,name):delattr(self,name)
         self._redock_index = 0
         self._placement_docks_tried = []
@@ -128,6 +129,15 @@ class BreakfastEpisode(CrossRoomManipulation):
             # above an object, both for pickup and loaded release. Full-body
             # A* checks these closer docks (including the payload) as usual.
             offsets = ((.30, 0), (.26, 0), (.30, .08), (.30, -.08)) + offsets
+        elif (room == 'dining' and not pickup and
+              getattr(self, 'object_info', {}).get(getattr(self, 'object_name', ''),
+                                                   {}).get('category') == 'pot'):
+            # A rim-held pot needs a centered release dock even on a low table.
+            # Previously the only close (.26 m) alternatives were angled,
+            # lateral docks; repeated .38-.50 m docks could never reach release.
+            # These are candidates only: the full loaded route still decides
+            # which one is physically clear before the base executes it.
+            offsets = ((.33, 0), (.30, 0), (.26, 0)) + offsets
         offsets = (*offsets, *((distance, lateral) for distance in (.26, .38, .50)
                               for lateral in (-.20, .20, -.35, .35)))
         for offset, lateral in offsets:
@@ -165,15 +175,40 @@ class BreakfastEpisode(CrossRoomManipulation):
                         abs(np.arctan2(np.sin(old[2]-dock[2]),np.cos(old[2]-dock[2]))) < .05
                         for old in tried):
                     continue
+            staged = None
+            # Validated 2026-11-16 (history groceries #55: failed -> 30/30 pass).
+            # On by default; CES_BASKET_STAGING=0 disables.
+            if carrying and getattr(self, '_raised_destination_body', None) and __import__('os').environ.get('CES_BASKET_STAGING', '1') != '0':
+                # Raised receptacle (basket): the carried object at travel height
+                # clips the receptacle wall on the final approach. Stop short,
+                # lift the object above the rim, then creep in with the arm held.
+                facing = np.array([np.cos(dock[2]), np.sin(dock[2])])
+                for back in (.35, .50):
+                    staging = dock.copy(); staging[:2] -= back*facing
+                    try:
+                        from cross_episode_sim.navigation.checked_route import checked_route
+                        path = checked_route(self, staging[:2], carrying, staging[2])
+                    except RuntimeError as exc:
+                        errors.append(f'staging {back}: {exc}'); continue
+                    staged = staging; break
+                if staged is None:
+                    continue
             try:
-                from cross_episode_sim.navigation.checked_route import checked_route
-                path = checked_route(self, dock[:2], carrying, dock[2])
+                if staged is None:
+                    from cross_episode_sim.navigation.checked_route import checked_route
+                    path = checked_route(self, dock[:2], carrying, dock[2])
             except RuntimeError as exc:
                 errors.append(str(exc)); continue
             self._accepted_route = path
             if carrying and getattr(self, '_trial_delivery', False):
                 self._trial_rejected_docks.add(self.trial_dock_key(room, dock))
-            if local_recovery and np.linalg.norm(self.base_pose()[:2]-dock[:2]) <= 1.5:
+            if staged is not None:
+                self.task_navigate(staged[:2], carrying, face=staged[2])
+                rim = self.raised_destination_rim()
+                if rim is not None:
+                    self.raise_payload_above(rim)
+                self.creep_loaded_to(dock)
+            elif local_recovery and np.linalg.norm(self.base_pose()[:2]-dock[:2]) <= 1.5:
                 from cross_episode_sim.skills.door_motion import dock_if_needed
                 dock_if_needed(self, dock[:2], dock[2])
             else:
@@ -452,7 +487,9 @@ class BreakfastEpisode(CrossRoomManipulation):
                 float(self.base_pose()[2]) - self._placement_pick_yaw,
                 obstacles, supported,
                 search_surface=getattr(self, '_search_whole_placement_surface', False),
-                excluded_regions=getattr(self, '_failed_placement_regions', ()))
+                excluded_regions=getattr(self, '_failed_placement_regions', ()),
+                approach_xy=(self.base_pose()[:2] if getattr(self, '_placement_rank_from_dock', False)
+                             else None))
         finally:
             self.model.geom_group[:] = groups
         if not candidates:
@@ -516,7 +553,8 @@ class BreakfastEpisode(CrossRoomManipulation):
         info = self.object_info[self.object_name]
         # Capture the actual successful pickup dock, including any grasp retry
         # repositioning. Keep it unchanged across destination redocking attempts.
-        self._placement_pick_yaw = float(self.base_pose()[2])
+        if not hasattr(self, '_placement_pick_yaw'):
+            self._placement_pick_yaw = float(self.base_pose()[2])
         self.review_phase = f'CARRY {info["role"]} TO {info["destination"].upper()}'
         self.prepare_carry_transition()
         try:

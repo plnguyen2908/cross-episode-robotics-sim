@@ -1,0 +1,76 @@
+# Protocol contract for generation.all_open_dataset, not a legacy sampler input.
+schema: cross_sim_dataset_protocol_v1
+name: all_open_v2
+implementation_status: generator_implemented_physical_batch_not_yet_qualified
+new_output_required: true
+tasks:
+  - set_table
+  - clear_and_store
+  - prepare_and_serve_meal
+  - unpack_and_sort_groceries
+  - warm_two_pots
+duration_basis: successful_1x_simulated_seconds_per_task
+room_doors:
+  initial_state: all_open
+  apply_to: inter_room_doors_only
+  verify_from_compiled_initial_state: true
+splits:
+  fine_tuning:
+    target_seconds_per_task: 3600
+    room_counts: [2, 3, 4, 5]
+    balanced_room_counts: true
+    minimum_successful_episodes_per_room_count_per_task: 1
+    dining_location: distant_from_kitchen
+    distance_metric: shortest_traversable_floor_path_m
+    minimum_distance_m: 6.0  # Adjustable with --minimum-dining-distance; recorded on resume.
+    minimum_room_crossings_for_three_or_more_rooms: 2
+    two_room_distance_controls: [room_dimensions, dining_table_placement]
+    appearance_distribution: limited
+    object_distribution: qualified_fine_tuning_pool
+  test_same_map:
+    target_seconds_per_task: 900
+    parent_source: successful_fine_tuning_episodes
+    room_counts: inherit_parent
+    preserve:
+      - accepted_room_geometry
+      - doorway_geometry_and_open_state
+      - kitchen_fixture_geometry_and_poses
+      - furniture_geometry_and_poses
+      - robot_start_pose
+      - navigation_collision_geometry
+    vary:
+      - qualified_task_object_instances
+      - task_object_colors
+      - wall_floor_furniture_materials
+      - lighting_theme
+      - visual_style_without_geometry_changes
+    require_parent_episode_id: true
+    require_static_geometry_fingerprint_match: true
+    forbid_house_resampling: true
+  test_new_map:
+    target_seconds_per_task: 900
+    room_counts: [6, 7]
+    balanced_room_counts: true
+    disjoint_layouts_from_fine_tuning: true
+    dining_location: farthest_reachable_non_kitchen_room
+    distance_metric: shortest_traversable_floor_path_m
+    farthest_ties: allowed
+    distance_check_after_furniture_placement: true
+    appearance_distribution: held_out
+    object_distribution: qualified_test_pool
+artifacts:
+  - parent_episode_id_for_same_map
+  - static_geometry_fingerprint
+  - accepted_layout_and_furniture_specification
+  - initial_room_door_states
+  - kitchen_to_room_shortest_path_distances
+  - kitchen_to_dining_shortest_path
+  - layout_image
+  - object_inventory_and_asset_overlap_audit
+  - prompt_and_executed_skill_sequence
+  - synchronized_onboard_rgbd_and_actions
+  - physical_success_and_duration_report
+evaluation:
+  same_map_memory: reuse_only_observation_derived_past_episode_maps
+  new_map_memory: no_test_map_preloading
+  simulator_truth: private_generation_validation_and_scoring_only

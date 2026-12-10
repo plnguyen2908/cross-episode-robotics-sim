@@ -13,6 +13,59 @@ def fixture(skill, target, **arguments):
     return [call('navigate', target=target), call(skill, target=target, **arguments)]
 
 
+def with_container_access(plan, sources):
+    """Open a closed start container before its first pick; close it after its last place.
+
+    `sources` maps object role -> container ('cup_drawer' or 'fridge'). Explicit
+    open/close steps already in the plan are kept unless they would repeat the
+    container's current state.
+    """
+    if not sources:
+        return plan
+    kind = {'cup_drawer': 'drawer', 'fridge': 'door'}
+    pending = {}
+    for role, container in sources.items():
+        pending.setdefault(container, set()).add(role)
+    is_open = {c: False for c in pending}
+    moved = set()
+    out, i = [], 0
+    while i < len(plan):
+        step = plan[i]
+        skill, args = step['skill'], step['arguments']
+        target = args.get('target')
+        # Fixture pairs are (navigate target=F, open_x/close_x target=F).
+        if (skill == 'navigate' and target in is_open and 'destination' not in args
+                and i+1 < len(plan) and plan[i+1]['arguments'].get('target') == target
+                and plan[i+1]['skill'].startswith(('open_', 'close_'))):
+            opening = plan[i+1]['skill'].startswith('open_')
+            if opening != is_open[target]:
+                out += plan[i:i+2]
+                is_open[target] = opening
+            i += 2
+            continue
+        # Only an object's first pick comes from its start container.
+        container = sources.get(target) if target not in moved else None
+        if skill == 'navigate' and container and 'destination' not in args and not is_open[container]:
+            out += fixture('open_'+kind[container], container)
+            is_open[container] = True
+        out.append(step)
+        if skill == 'place' and out:
+            # The transfer just finished: which role did it carry?
+            carried = next((s['arguments']['target'] for s in reversed(out[:-1])
+                            if s['skill'] == 'pick'), None)
+            container = sources.get(carried) if carried not in moved else None
+            moved.add(carried)
+            if container:
+                pending[container].discard(carried)
+                later_explicit = any(s['arguments'].get('target') == container
+                                     and s['skill'].startswith('close_') for s in plan[i+1:])
+                if not pending[container] and is_open[container] and not later_explicit:
+                    out += fixture('close_'+kind[container], container)
+                    is_open[container] = False
+        i += 1
+    return out
+
+
 def roles(category, count):
     if isinstance(count, bool) or not isinstance(count, int) or count < 1:
         raise ValueError(f'{category} count must be a positive integer')

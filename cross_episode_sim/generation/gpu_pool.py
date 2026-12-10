@@ -17,6 +17,16 @@ def available_gpus():
         'nvidia-smi', '--query-compute-apps=gpu_uuid', '--format=csv,noheader'],
         text=True, timeout=20)
     busy = set(processes.split())
+    # Explicit operator choice of shared GPUs (e.g. CES_DATAGEN_GPUS=5,6,3,4,1):
+    # use exactly these, even with other jobs on them; workers still take one
+    # lease per GPU, so each listed GPU runs at most one episode at a time.
+    chosen = os.environ.get('CES_DATAGEN_GPUS')
+    if chosen:
+        wanted = [v.strip() for v in chosen.split(',') if v.strip()]
+        rows = {index: dict(index=index, uuid=uuid, free=int(free), utilization=int(utilization))
+                for index, uuid, free, utilization in csv.reader(listing.splitlines(), skipinitialspace=True)
+                if free.strip().isdigit() and utilization.strip().isdigit()}
+        return [rows[v] for v in wanted if v in rows]
     visible = os.environ.get('CUDA_VISIBLE_DEVICES')
     allowed = None if visible is None else [v.strip() for v in visible.split(',') if v.strip()]
     result = []
@@ -42,8 +52,13 @@ def lease_gpu(requested='auto', *, waiting=None):
     directory.mkdir(exist_ok=True)
     last_notice = -float('inf')
     while True:
-        for row in available_gpus():
-            lock = (directory / f"{row['uuid']}.lock").open('a')
+        # CES_DATAGEN_SLOTS_PER_GPU=N lets N episodes share one GPU (they are
+        # mostly CPU-bound). Slot 0 keeps the original lock name, so processes
+        # started before this option still coordinate correctly.
+        slots = max(1, int(os.environ.get('CES_DATAGEN_SLOTS_PER_GPU', '1')))
+        for row, slot in ((row, slot) for slot in range(slots) for row in available_gpus()):
+            name = f"{row['uuid']}.lock" if slot == 0 else f"{row['uuid']}.slot{slot}.lock"
+            lock = (directory / name).open('a')
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:

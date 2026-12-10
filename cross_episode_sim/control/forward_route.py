@@ -52,7 +52,25 @@ def forward_route(path, pose_clear, *, nav_speed, turn_speed, reverse_first=Fals
         if abs(yaw-start[2])<1e-6:return []
         segment=make_segment(start,start[:2],start[2],yaw,'turn',nav_speed,turn_speed,
                              minimum=max(.3,1.875*abs(yaw-start[2])/turn_speed))
-        return [segment] if checked(segment) else None
+        if checked(segment):return [segment]
+        # The short turn can sweep the mast/base into a fixture front while the
+        # other direction is clear (v4 new-layout groceries, 2026-11-17). Only
+        # when the short way is blocked and the turn is large, try the other
+        # way in checked steps of at most 60 degrees; yaw stays continuous.
+        # CES_ALT_TURN=0 disables.
+        import os
+        delta=yaw-start[2]
+        if os.environ.get('CES_ALT_TURN','1')=='0' or abs(delta)<np.radians(90):return None
+        other=delta-np.sign(delta)*2*np.pi
+        steps=int(np.ceil(abs(other)/np.radians(60)))
+        cursor=np.asarray(start,dtype=float).copy();segments=[]
+        for _ in range(steps):
+            end=cursor[2]+other/steps
+            piece=make_segment(cursor,cursor[:2],cursor[2],end,'turn',nav_speed,turn_speed,
+                               minimum=max(.3,1.875*abs(other/steps)/turn_speed))
+            if not checked(piece):return None
+            segments.append(piece);cursor=piece.end.copy()
+        return segments
 
     moves=[p for p in path[1:] if np.linalg.norm(p[:2]-current[:2])>1e-6]
     if reverse_first and moves:
@@ -86,6 +104,11 @@ def forward_route(path, pose_clear, *, nav_speed, turn_speed, reverse_first=Fals
         if np.min(np.linalg.norm(tangent,axis=1))<1e-5:return None
         headings=np.unwrap(np.arctan2(tangent[:,1],tangent[:,0]))
         headings+=current[2]+wrap(headings[0]-current[2])-headings[0]
+        first=turn(current,headings[0])
+        if first is None:return None
+        if first:
+            # A turn taken the other way ends a full turn away from headings[0].
+            headings+=first[-1].end[2]-headings[0]
         ds=np.linalg.norm(np.diff(curve(params),axis=0),axis=1)
         dy=np.abs(np.diff(headings))
         curvature=dy/np.maximum(ds,1e-9)
@@ -102,9 +125,8 @@ def forward_route(path, pose_clear, *, nav_speed, turn_speed, reverse_first=Fals
         times=np.r_[0.,np.cumsum(2*ds/np.maximum(speed[:-1]+speed[1:],1e-8))]
         seg=ForwardCurve(curve,params,times,headings,np.r_[xy[0],headings[0]],
                          np.r_[xy[-1],headings[-1]],float(ds.sum()),float(dy.sum()))
-        first=turn(current,headings[0])
         last=turn(seg.end,final_yaw)
-        if first is None or last is None or not checked(seg):return None
+        if last is None or not checked(seg):return None
         return prefix+first+[seg]+last
 
     # Try the strongest shortcut first, then progressively retain more waypoints.
