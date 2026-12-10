@@ -1,6 +1,7 @@
 """Oracle LinearBot pilots on saved two-room Set Table and Warm Two Pots houses."""
 
 import argparse
+import copy
 import json
 import os
 import shutil
@@ -18,6 +19,10 @@ from cross_episode_sim.tasks.room_doors import install_room_doors
 
 from .demo import NS, OPEN, LinearBotSkillInterface, timed_skill
 from .scene import robot_xml
+
+# House datagen thresholds, in kg and metres.
+TWO_HAND_MASS_KG = 1.0
+TWO_HAND_SPAN_M = 0.25
 
 
 def read(path):
@@ -48,7 +53,7 @@ def house_model(episode, robot_dir, *, baked=False):
 
 
 class HouseSkills(LinearBotSkillInterface):
-    def __init__(self, episode, model, out, *, bowl_hand="both"):
+    def __init__(self, episode, model, out, *, bowl_hand="auto"):
         from cross_episode_sim.control.action_recording import ActionRecording
 
         self.bowl_hand = bowl_hand
@@ -61,6 +66,11 @@ class HouseSkills(LinearBotSkillInterface):
         self.cfg = read(episode / "config.json")
         self.manifest = read(episode / "task_manifest.json")
         self.items = read(episode / "adapter.json")["selected_objects"]
+        self.next_hand = ("right", "left")[self.cfg["scene"]["seed"] % 2]
+        self.hand_trials = []
+        self.load_specs = {}
+        self.pot_rims = {}
+        self.cookware = {i["body"] for i in self.items if i["category"] == "pot"}
         self.by_role = {i["role"]: i for i in self.items}
         self.table = "dining_table_dining_room_main"
         graph = read(episode / "room_graph.json")
@@ -78,14 +88,25 @@ class HouseSkills(LinearBotSkillInterface):
         for item in self.items:
             # Pinch the rim of a wide vessel. Positions are in the asset frame.
             bounds = read(Path(item["setup"]["model_xml"]).with_name("metadata.json"))["bounds"]
+            # Use the instantiated bounding box when available (including scene scaling).
+            box_name = item["body"].removesuffix("_main") + "_reg_bbox"
+            box = mj.mj_name2id(model, mj.mjtObj.mjOBJ_GEOM, box_name)
+            span = 2 * model.geom_size[box] if box >= 0 else np.subtract(bounds[1], bounds[0])
+            self.load_specs[item["body"]] = (
+                float(model.body_subtreemass[model.body(item["body"]).id]),
+                float(np.max(span)),
+            )
             xoff = bounds[0][0] + 0.008
             handles[item["body"]] = {
                 "any": (xoff, 0, bounds[1][2] + 0.016),
                 "left": (xoff, 0, bounds[1][2] - 0.012),
                 "right": (bounds[1][0] - 0.008, 0, bounds[1][2] - 0.012),
             }
-            if item["category"] == "bowl" and bowl_hand == "right":
-                handles[item["body"]]["any"] = handles[item["body"]]["right"]
+            if item["category"] == "pot":
+                # Pinch opposite sides of the vessel wall, inside the projecting handles.
+                radius = (bounds[1][1] - bounds[0][1]) / 2
+                rim_z = bounds[1][2] + 0.00154
+                self.pot_rims[item["body"]] = (0.89 * radius, rim_z)
         super().__init__(
             self.cfg["task"], None, prepared=(model, {}, {}, handles), base_pose=self.manifest["robot_spawn"]
         )
@@ -194,25 +215,131 @@ class HouseSkills(LinearBotSkillInterface):
         self.drive(*target, yaw)
         self.last_outward = outward
 
+    def approach_release(self, item, destination, sides, at):
+        if len(sides) != 2 or item not in self.cookware:
+            return super().approach_release(item, destination, sides, at)
+        # Keep the two wrists rigid relative to each other until the surface
+        # takes the load. Use the mobile base and shared vertical slide.
+        target = self.target(item, destination)
+        xy = self.targets[self.base_ids][:2] + target[:2] - self.xyz(item)[:2]
+        self.drive(*xy, self.targets[self.base_ids][2])
+        lift = self.m.actuator(NS + "lift_joint_act").id
+        support = self.support_for(destination)
+        for extra in (0.0, 0.008, 0.016):
+            if self.contacts(item, support):
+                break
+            delta = min(0.0, target[2] - self.xyz(item)[2] - extra)
+            self.interpolate([lift], np.array([self.targets[lift] + delta]), max(0.25, abs(delta) / 0.09))
+        if not self.contacts(item, support):
+            raise RuntimeError(f"Cookware did not reach {destination}")
+        for side in sides:
+            at[side] = self.tcp(side)
+
+    def retreat_after_release(self, item, destination, at):
+        if destination == "dining" and item in self.cookware and len(at) == 2:
+            lift = self.m.actuator(NS + "lift_joint_act").id
+            self.interpolate([lift], self.targets[[lift]] + 0.095, 0.8)
+        else:
+            super().retreat_after_release(item, destination, at)
+
     def land_on_support(self, destination):
         return True
 
     def support_for(self, destination):
         return "stove_main_group_main" if destination.startswith("burner") else self.table
 
-    def transfer(self, i, target, room, source="kitchen", slot="dining"):
-        body = i["body"]
-        hand = self.bowl_hand if i["category"] == "bowl" else "right"
-        # Line up the right shoulder with the outside rim before the single-arm pick.
-        shift = 0.12 if i["category"] == "bowl" and hand == "right" else None
-        self.dock_house(self.xyz(body), source, hand, lateral_shift=shift)
-        self.pick(body, hand=hand)
-        self.dock_house(target, room, hand)
-        for side, held in self.held.items():
-            if held == body:
-                self.offsets[side] = self.tcp(side) - self.xyz(body)
-        self.goals[slot] = target
-        self.place(body, slot, hand=hand)
+    def hand_candidates(self, item):
+        mass, span = self.load_specs[item["body"]]
+        if mass >= TWO_HAND_MASS_KG or span >= TWO_HAND_SPAN_M:
+            return ("both",), "mass or span"
+        if item["category"] == "bowl" and self.bowl_hand != "auto":
+            return (self.bowl_hand,), "explicit bowl setting"
+        preferred = self.next_hand
+        self.next_hand = "left" if preferred == "right" else "right"
+        return (preferred, self.next_hand), "single-hand load"
+
+    def transfer(self, item, target, room, source="kitchen", slot="dining"):
+        body = item["body"]
+        hands, reason = self.hand_candidates(item)
+        vessel = hands == ("both",) and body in self.cookware
+        on_stove = vessel and self.burner(item["role"]) is not None
+        mast_height = 0.40 if on_stove else 0.49
+        if on_stove:
+            # Approach below the overhead microwave with wrists across the
+            # counter, independent of how the pan settled on its burner.
+            candidates = [
+                ("both", distance, shift, angle)
+                for distance in (0.57, 0.53)
+                for shift in (0, 0.025, -0.025)
+                for angle in (0, 15, -15)
+            ]
+        elif vessel:
+            candidates = [("both", 0.48, shift, 0) for shift in (0.035, 0, -0.035)]
+        else:
+            candidates = [(hand, 0.58, None, 0) for hand in hands]
+        # An oracle demonstration contains one continuous successful physical path.
+        # Failed alternatives and their reasons remain in hand_trials.
+        saved_data = copy.copy(self.d) if len(candidates) > 1 else None
+        fields = ("targets", "held", "offsets", "waits", "heat", "release_evidence", "goals")
+        saved = {k: copy.deepcopy(getattr(self, k)) for k in fields}
+        previous_outward = getattr(self, "last_outward", None)
+        steps, events = len(self.frames), len(self.events)
+        for n, (hand, distance, shift, angle) in enumerate(candidates):
+            mass, span = self.load_specs[body]
+            trial = dict(item=item["role"], hand=hand, mass_kg=mass, span_m=span, reason=reason)
+            self.hand_trials.append(trial)
+            h = self.handles[body]
+            if vessel:
+                radius, rim_z = self.pot_rims[body]
+                a = np.deg2rad(angle)
+                x, y = radius * np.cos(a), radius * np.sin(a)
+                if on_stove:
+                    outward = self.manifest["outward"][source]
+                    yaw = np.arctan2(outward[0], -outward[1]) + a
+                    local = self.d.body(body).xmat.reshape(3, 3).T @ [np.cos(yaw), np.sin(yaw), 0]
+                    x, y = radius * local[:2]
+                h.update(left=(-x, -y, rim_z), right=(x, y, rim_z))
+                trial.update(rim_angle_deg=angle, dock_distance_m=distance, lateral_shift_m=shift)
+            elif hand != "both":
+                if item["category"] == "bowl":
+                    h["any"] = h[hand]
+                    shift = 0.12 if hand == "right" else -0.12
+                else:
+                    x = h["left" if hand == "right" else "right"][0]
+                    h["any"] = (x, 0, h["any"][2])
+            try:
+                self.dock_house(self.xyz(body), source, hand, distance=distance, lateral_shift=shift, lift=mast_height)
+                lift = 0.15 if item["category"] == "bowl" and hand == "left" else 0.12
+                self.pick(body, hand=hand, lift_distance=lift)
+                trial["picked"] = True
+                self.dock_house(
+                    target,
+                    room,
+                    hand,
+                    distance=0.54 if on_stove else distance,
+                    lateral_shift=shift if vessel else None,
+                    lift=mast_height,
+                )
+                for side in self.held:
+                    self.offsets[side] = self.tcp(side) - self.xyz(body)
+                self.goals[slot] = target
+                self.place(body, slot, hand=hand)
+                trial["placed"] = True
+                return
+            except RuntimeError as exc:
+                trial["error"] = str(exc)
+                print(f"Rejected {item['role']} {hand} transfer: {exc}", flush=True)
+                if n + 1 == len(candidates):
+                    raise
+                self.d = copy.copy(saved_data)
+                for key, value in saved.items():
+                    setattr(self, key, copy.deepcopy(value))
+                if previous_outward is None:
+                    self.__dict__.pop("last_outward", None)
+                else:
+                    self.last_outward = previous_outward
+                del self.frames[steps:], self.actions[steps:], self.events[events:]
+                # ActionRecording trims the rejected samples at the next physics step.
 
     def run(self):
         if self.task == "set_table":
@@ -373,7 +500,10 @@ def main():
     parser.add_argument("--robot-dir", type=Path, default=os.getenv("CES_LINEARBOT_DIR"))
     parser.add_argument("--no-video", action="store_true", help="Physics-only development run")
     parser.add_argument(
-        "--bowl-hand", choices=("right", "both"), default="both", help="Hand assignment for Set Table bowl transfers"
+        "--bowl-hand",
+        choices=("auto", "left", "right", "both"),
+        default="auto",
+        help="Hand assignment for Set Table bowl transfers",
     )
     args = parser.parse_args()
     if not args.robot_dir:
@@ -387,7 +517,7 @@ def main():
     )
 
 
-def run_house(episode, model, out, video, robot_dir, *, bowl_hand="both"):
+def run_house(episode, model, out, video, robot_dir, *, bowl_hand="auto"):
     for name in (
         "scene.xml",
         "room_doors.json",
@@ -418,6 +548,7 @@ def run_house(episode, model, out, video, robot_dir, *, bowl_hand="both"):
         state=state,
         simulated_seconds=s.d.time,
         skills=s.events,
+        hand_trials=s.hand_trials,
     )
     s.report = report
     s.rec.sample(s)

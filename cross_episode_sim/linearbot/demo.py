@@ -283,7 +283,7 @@ class LinearBotSkillInterface:
         self.verify_held()
 
     @timed_skill
-    def pick(self, item, *, hand):
+    def pick(self, item, *, hand, lift_distance=0.12):
         self.event("pick", item=item, hand=hand)
         sides = arms(hand)
         if any(self.held.get(s) not in (None, item) for s in sides):
@@ -291,7 +291,7 @@ class LinearBotSkillInterface:
         p = self.xyz(item)
         self.verify_held()
         self.pinch(item, [s for s in sides if s not in self.held])
-        self.move({s: self.tcp(s) + [0, 0, 0.12] for s in sides})
+        self.move({s: self.tcp(s) + [0, 0, lift_distance] for s in sides})
         for s in sides:
             self.held[s] = item
             self.offsets[s] = self.tcp(s) - self.xyz(item)
@@ -333,16 +333,7 @@ class LinearBotSkillInterface:
         self.verify_held()
         p = self.target(item, destination)
         at = {s: p + self.offsets[s] for s in sides}
-        self.move({s: v + [0, 0, 0.025 if destination == "blender" else 0.07] for s, v in at.items()})
-        if self.land_on_support(destination):
-            support = self.support_for(destination)
-            if not self.contacts(item, support):
-                self.move(at)
-            if not self.contacts(item, support):
-                self.verify_held()
-        else:
-            self.move(at)
-            self.verify_held()
+        self.approach_release(item, destination, sides, at)
         for s in sides:
             self.targets[self.fingers[s]] = OPEN
             del self.held[s]
@@ -353,9 +344,7 @@ class LinearBotSkillInterface:
                 all(self.d.joint(NS + f"joint{i}_{SIDES[s]}").qpos[0] < OPEN + 0.002 for i in (7, 8)) for s in sides
             ):
                 break
-        # Clear the space above the pitcher before the other arm reseats the lid.
-        retreat = [-0.23, 0.06, 0.09] if destination == "blender" else [0, 0, 0.095]
-        self.move({s: v + retreat for s, v in at.items()})
+        self.retreat_after_release(item, destination, at)
         for _ in range(50):
             root = self.m.body(item).id
             if np.linalg.norm(self.d.cvel[root]) < 0.025 and (
@@ -385,6 +374,23 @@ class LinearBotSkillInterface:
             raise RuntimeError(
                 f"Release {item} to {destination}: object {pos.round(3)}, target {p.round(3)}, support={supported}"
             )
+
+    def retreat_after_release(self, item, destination, at):
+        # Clear the space above the pitcher before the other arm reseats the lid.
+        retreat = [-0.23, 0.06, 0.09] if destination == "blender" else [0, 0, 0.095]
+        self.move({s: v + retreat for s, v in at.items()})
+
+    def approach_release(self, item, destination, sides, at):
+        self.move({s: v + [0, 0, 0.025 if destination == "blender" else 0.07] for s, v in at.items()})
+        if self.land_on_support(destination):
+            support = self.support_for(destination)
+            if not self.contacts(item, support):
+                self.move(at)
+            if not self.contacts(item, support):
+                self.verify_held()
+        else:
+            self.move(at)
+            self.verify_held()
 
     def land_on_support(self, destination):
         return destination == "storage_shelf"

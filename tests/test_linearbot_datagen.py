@@ -38,3 +38,20 @@ def test_cleaning_requires_brush_contact_and_physical_removal(robot_dir):
     assert sim.score()
     sim.brushed.clear()
     assert not sim.score()
+
+
+def test_house_hand_choice_uses_load_then_alternates_light_items():
+    from types import SimpleNamespace
+
+    from cross_episode_sim.linearbot.house import HouseSkills
+
+    item = {"body": "load", "category": "bowl"}
+    policy = SimpleNamespace(next_hand="left", bowl_hand="auto", load_specs={"load": (0.4, 0.20)})
+    choose = HouseSkills.hand_candidates
+    assert choose(policy, item)[0] == ("left", "right")
+    assert choose(policy, item)[0] == ("right", "left")
+    policy.bowl_hand = "left"
+    assert choose(policy, item)[0] == ("left",)
+    for mass, span in [(1.0, 0.20), (0.4, 0.25)]:
+        policy.load_specs["load"] = (mass, span)
+        assert choose(policy, item)[0] == ("both",)

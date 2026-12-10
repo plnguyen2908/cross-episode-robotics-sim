@@ -5,8 +5,14 @@ The LinearBot version has explicit hand selection. The original Franka skills us
 ## Two-room house datagen
 
 Run an oracle LinearBot episode using the objects, furniture and open kitchen–dining doorway of a saved house.
-Set Table uses both hands on each bowl by default. With `--bowl-hand right`, the right gripper pinches the outside rim, carries the bowl through the doorway, and releases it on the dining table. Cups use the right gripper in both versions. Warm Two Pots uses the right gripper
-to transfer the vessels and rotate the two native burner knobs. The private household scorer checks the final
+House transfers choose hands from the object's simulated mass and longest dimension. The default uses both
+hands at 1.0 kg or 25 cm and above. These are datagen thresholds. For lighter, smaller objects, the scene seed
+selects the first preferred hand and subsequent transfers alternate. If a physical transfer fails, the oracle
+restores the state before the attempt and tries the other hand. Large cookware keeps both hands, with alternate
+docks and rim grasps available. Rejected attempts and their reasons are saved in `report.json` under
+`hand_trials`. The accepted action recording is continuous. The stove knobs use the right hand.
+For controlled bowl comparisons, use `--bowl-hand left`, `right`, or `both`.
+The private household scorer checks the final
 object supports, exact requested contents and empty hands. The stove task also checks heating time, distinct
 burners and their final switch states.
 
@@ -25,7 +31,18 @@ layout. Successful episodes render three separate RGB-D streams. The lift camera
 wrists use `left_wrist` and `right_wrist`. Each RGB video is 640×480 H.264 at 25 fps. Each depth stream is
 lossless FFV1 at 5 fps in millimetres. `onboard_streams.json` records and verifies all six frame counts.
 `--no-video` runs a physics-only pilot. Navigation in these two examples uses the saved portal and task
-bindings as an oracle. This validation covers one house and one episode per task.
+bindings as an oracle. The automatic hand policy passed one saved house episode per task:
+
+| House episode | Verified transfers | Pick / place duration (simulated seconds) |
+| --- | --- | --- |
+| Set Table, 000006 | Right bowl, left bowl, right cup, left cup, all delivered to the dining table | Pick 10.60–12.30, place 6.90–10.18 |
+| Warm Two Pots, 000000 | Both grippers on each 28.8 cm pan from counter to burner and from burner to dining table | Pick 11.62–15.96, place 4.02–5.08 |
+
+The loaded pans use the common vertical slide for set-down. Pickup from the stove uses a lower
+lift setting to clear the overhead microwave. The longest pan pick included arm tracking and grip
+confirmation. Four knob turns took 21.44–24.16 s including contact acquisition. The 30 s heating
+wait is explicit. Long cross-room navigation included undocking, doorway traversal and approach.
+The skill reports give per-call tracking and readiness times. These timings cover the tested houses.
 
 ## Ten-family datagen
 
