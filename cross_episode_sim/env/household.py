@@ -12,11 +12,13 @@ from cross_episode_sim.tasks.breakfast.episode import BreakfastEpisode, build_co
 
 
 class CompositeController(ContainedPayloadMixin,BreakfastEpisode):
-    video_filename = 'composite.mp4'
+    # No composite.mp4 / head_camera.mp4 (user, 2026-12-09): after a successful episode the onboard streams are
+    # rendered from the action recording (PhysicalCompositeEnvironment.render, recording/onboard_streams.py).
+    video_filename = 'nav_rgb.mp4'   # the episode video named in report.json
+    running_video = False
 
     def render_video_frame(self, stage, time):
-        from cross_episode_sim.tasks.history_views import render_history_views
-        self.writer.append_data(render_history_views(self, record_raw=True))
+        pass
 
     def select_object(self,obj):
         super().select_object(obj)
@@ -730,10 +732,11 @@ class PhysicalCompositeEnvironment:
                             qvel=c.data.qvel, ctrl=c.data.ctrl, time=c.data.time)
         # mj_saveLastXML serializes the process-global last XML import, which is
         # not the MjSpec-built model containing the added robot and room doors.
-        mujoco.mj_saveModel(c.model, str(self.output/'model.mjb'), None)
+        # No compiled model.mjb (user, 2026-12-09): scene.xml + task_manifest.json + action_recording/layout.json
+        # rebuild this model (visuals/saved.saved_layout_model).
         (self.output/'initial_snapshot.json').write_text(json.dumps(self.snapshot(), indent=2))
         from cross_episode_sim.generation.house_overview import render_house_overview
-        render_house_overview(self.output)
+        render_house_overview(self.output, c.model)
 
     def _observe_world(self):
         c = self.controller
@@ -762,9 +765,20 @@ class PhysicalCompositeEnvironment:
         if speedup != 1.:
             raise ValueError('Composite videos preserve simulated time')
         self.goals_passed = True
-        self.controller.finish_run_outputs(True)
+        c = self.controller
+        c.finish_run_outputs(True)
+        capture = getattr(c, '_action_capture', None)
+        if capture is None or not capture.initialized:
+            raise RuntimeError('Onboard streams need the action recording (record_action_replay)')
+        c.report['success'] = True
+        capture.save(c)
+        from cross_episode_sim.recording.onboard_streams import render_episode_streams
+        baked = (getattr(c, 'kitchen_stats', None) or {}).get('baked_visuals')
+        render_episode_streams(c.model, self.output, namespace=c.profile.namespace,
+                               visuals='baked' if (baked or {}).get('applied') else 'plain', baked_visuals=baked,
+                               scene='rendered by datagen from its running model and action_recording/actions.npz')
         self.rendered = True
-        return self.output/self.controller.video_filename
+        return self.output/'nav_rgb.mp4'
 
     def close(self):
         if self.closed or self.controller is None:

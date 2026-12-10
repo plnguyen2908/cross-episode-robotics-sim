@@ -3,7 +3,9 @@ import json
 from pathlib import Path
 
 
-def render_house_overview(folder):
+def render_house_overview(folder, model=None):
+    """``model``: the episode's model (datagen passes its running one); else model.mjb when present, else the
+    episode rebuilt from scene.xml + task_manifest.json (visuals/saved.recorded_model)."""
     import mujoco
     import numpy as np
     from PIL import Image
@@ -11,7 +13,15 @@ def render_house_overview(folder):
     target=folder/'house_overview.png'
     if target.exists():
         return target
-    model=mujoco.MjModel.from_binary_path(str(folder/'model.mjb'))
+    if model is not None:
+        import copy
+        model=copy.deepcopy(model)   # the offscreen size set below must not change the caller's model
+    else:
+        if (folder/'model.mjb').exists():
+            model=mujoco.MjModel.from_binary_path(str(folder/'model.mjb'))
+        else:
+            from cross_episode_sim.visuals.saved import recorded_model
+            model=recorded_model(folder)
     data=mujoco.MjData(model)
     with np.load(folder/'initial_state.npz') as state:
         mujoco.mj_setState(model,data,state['state'],int(state['state_type']))
@@ -40,7 +50,7 @@ def render_house_overview(folder):
         Image.fromarray(renderer.render().copy()).save(folder/'house_overview.tmp.png')
     (folder/'house_overview.tmp.png').replace(target)
     (folder/'house_overview.json').write_text(json.dumps(dict(
-        source='model.mjb + initial_state.npz',physical_rerun=False,
+        source='episode model + initial_state.npz',physical_rerun=False,
         diagnostic_only=True,azimuth=90,elevation=-58,lookat=cam.lookat.tolist(),
         distance=cam.distance),indent=2))
     return target

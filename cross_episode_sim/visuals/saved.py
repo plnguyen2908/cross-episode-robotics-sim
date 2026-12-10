@@ -25,23 +25,31 @@ def saved_layout_model(source, old=None):
     """Return (model, report) for a saved episode folder from scene.xml + task_manifest.json alone.
 
     If ``old`` (the saved model.mjb, optional) is given, the layout is checked against it and its physical
-    parameters are copied; otherwise the datagen controller settings are applied (controller/runtime_settings).
+    parameters are copied. Otherwise action_recording/layout.json (written by datagen since 2026-12-09) gives the
+    joints, the order to check and the controller settings; without it the v4 rule and settings apply.
     """
     from cross_episode_sim.controller.house_scene import make_house
     from cross_episode_sim.visuals.baked import sync_baked_colors
     source = Path(source)
     manifest = json.loads((source/'task_manifest.json').read_text())
+    layout_file = source/'action_recording/layout.json'
+    layout = json.loads(layout_file.read_text()) if layout_file.exists() else None
     keep = saved_joint_bodies(manifest)
     free = [b['body'] for b in manifest['bindings']]
     dynamic = list(dict.fromkeys(free + list(manifest.get('dynamic_fixtures', []))))
 
     def freeze_like_saved(spec):
-        """Delete the fixture joints datagen froze (all but the task's dynamic fixtures and room doors)."""
+        """Delete the joints the recorded model did not have: those not named in layout.json (datagen since
+        2026-12-09), else (v4) the fixture joints datagen froze (all but the task's dynamic fixtures and room doors)."""
+        named = set(layout['joints']) if layout else None
         for body in spec.bodies:
-            if body.name in keep or body.name.startswith('room_door_'):
+            if named is None and (body.name in keep or body.name.startswith('room_door_')):
                 continue
             for joint in list(body.joints):
-                if joint.type != mujoco.mjtJoint.mjJNT_FREE:
+                if named is not None:
+                    if joint.name not in named:
+                        spec.delete(joint)
+                elif joint.type != mujoco.mjtJoint.mjJNT_FREE:
                     spec.delete(joint)
     spawn = manifest['robot_spawn']
     robot = manifest.get('robot', 'franka_tidybot')
@@ -61,8 +69,16 @@ def saved_layout_model(source, old=None):
         copy_saved_physics(old, model)
         settings = 'copied from model.mjb'
     else:
-        from cross_episode_sim.controller.runtime_settings import apply_controller_settings, V4
-        settings = apply_controller_settings(model, robot, V4)
+        from cross_episode_sim.controller.runtime_settings import apply_controller_settings, ControllerSettings, V4
+        if layout:
+            names = lambda n, get: [get(i).name for i in range(n)]
+            sizes = {k: int(getattr(model, k)) for k in ('nq', 'nv', 'nu', 'na', 'nmocap', 'neq')}
+            if (names(model.njnt, model.joint) != layout['joints'] or names(model.nu, model.actuator) != layout['actuators']
+                    or any(sizes[k] != layout[k] for k in sizes)):
+                raise RuntimeError(f'{source.name}: rebuilt joints/actuators/sizes differ from action_recording/layout.json')
+            settings = apply_controller_settings(model, robot, ControllerSettings(**layout['controller_settings']))
+        else:
+            settings = apply_controller_settings(model, robot, V4)
     sync_baked_colors(model)
     return model, dict(baked_visuals=info.get('baked_visuals'), controller_settings=settings)
 

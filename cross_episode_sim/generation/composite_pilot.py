@@ -334,8 +334,9 @@ def load_resume_configs(root):
 def completed_result(folder):
     try:
         report = json.loads((folder / 'report.json').read_text())
-        video = folder / report['video']
-        if report.get('success') is True and video.is_file() and video.stat().st_size:
+        from cross_episode_sim.recording.onboard_streams import episode_video
+        video = episode_video(folder, report)
+        if report.get('success') is True and video is not None and video.stat().st_size:
             return dict(success=True, output=str(folder), skipped=True)
     except (OSError, ValueError, KeyError, TypeError):
         pass

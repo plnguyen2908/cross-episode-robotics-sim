@@ -24,25 +24,12 @@ from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-FPS = 25
 
 
 def episodes(dataset, split):
     for folder in sorted((dataset/split/'batches').glob('*/*')):
         if (folder/'task_manifest.json').exists() and (folder/'action_recording/actions.npz').exists():
             yield folder
-
-
-def frame_count(video):
-    import imageio.v2 as imageio
-    with imageio.get_reader(video) as reader:
-        return reader.count_frames()
-
-
-def writer(path):
-    import imageio.v2 as imageio
-    return imageio.get_writer(str(path), fps=FPS, codec='libx264', pixelformat='yuv420p',
-                              output_params=['-movflags', '+faststart'])
 
 
 def load_model(folder, visuals):
@@ -63,61 +50,9 @@ def load_model(folder, visuals):
     return model, bv
 
 
-STREAMS = ('nav_rgb.mp4', 'nav_depth.mkv', 'wrist_rgb.mp4', 'wrist_depth.mkv')
-DEPTH_SCALE = 1000   # depth files: uint16 millimetres; 0 = no return (beyond 65.535 m or invalid)
-DEPTH_EVERY = 5      # depth at 5 fps (user, 2026-12-09): depth frame j = RGB frame 5j, t = j/5 s
-
-
-class DepthWriter:
-    """Lossless 16-bit depth video (FFV1 gray16le in Matroska), one frame per call, metres in."""
-    def __init__(self, path, width=640, height=480, fps=FPS//DEPTH_EVERY):
-        import subprocess, imageio_ffmpeg
-        self.proc = subprocess.Popen([imageio_ffmpeg.get_ffmpeg_exe(), '-loglevel', 'error', '-y', '-f', 'rawvideo',
-                                      '-pix_fmt', 'gray16le', '-s', f'{width}x{height}', '-r', str(fps), '-i', '-',
-                                      '-c:v', 'ffv1', '-level', '3', '-g', '1', '-slices', '4', '-slicecrc', '1',
-                                      '-f', 'matroska', str(path)], stdin=subprocess.PIPE)
-
-    def append(self, depth_m):
-        import numpy as np
-        mm = np.rint(np.nan_to_num(depth_m, nan=0., posinf=0.)*DEPTH_SCALE)
-        mm[(mm < 0) | (mm > 65535)] = 0
-        self.proc.stdin.write(mm.astype('<u2').tobytes())
-
-    def close(self):
-        self.proc.stdin.close()
-        if self.proc.wait():raise RuntimeError('ffmpeg depth encoder failed')
-
-
-def read_depth(path, width=640, height=480):
-    """Frames (N, H, W) float32 metres from a depth file written by DepthWriter (0 -> nan)."""
-    import subprocess, imageio_ffmpeg, numpy as np
-    raw = subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), '-loglevel', 'error', '-i', str(path), '-f', 'rawvideo',
-                          '-pix_fmt', 'gray16le', '-'], capture_output=True, check=True).stdout
-    mm = np.frombuffer(raw, '<u2').reshape(-1, height, width).astype(np.float32)
-    mm[mm == 0] = np.nan
-    return mm/DEPTH_SCALE
-
-
-OLD_FILES = ('composite.mp4', 'head_camera.mp4', 'action_recording/model.mjb', 'model.mjb')   # model.mjb: datagen's copy (usually a hard link)
-
-
-def packets(path):
-    import subprocess, imageio_ffmpeg
-    probe = os.path.join(os.path.dirname(imageio_ffmpeg.get_ffmpeg_exe()), 'ffprobe')
-    probe = probe if os.path.exists(probe) else 'ffprobe'
-    out = subprocess.run([probe, '-v', 'error', '-select_streams', 'v:0', '-count_packets', '-show_entries',
-                          'stream=nb_read_packets', '-of', 'csv=p=0', str(path)], capture_output=True, text=True, check=True)
-    return int(out.stdout.strip())
-
-
-def verify_streams(base, meta):
-    """Frame counts of the four files match the recording (raises otherwise)."""
-    want = {'nav_rgb.mp4': meta['frames'], 'wrist_rgb.mp4': meta['frames'],
-            'nav_depth.mkv': meta['depth_frames'], 'wrist_depth.mkv': meta['depth_frames']}
-    got = {name: packets(base/name) for name in want}
-    if got != want:
-        raise RuntimeError(f'{base.name}: stream frame counts {got} != {want}')
-    return got
+from cross_episode_sim.recording.onboard_streams import (  # noqa: E402  (shared with datagen)
+    FPS, STREAMS, DEPTH_SCALE, DEPTH_EVERY, OLD_FILES, DepthWriter, read_depth, packets, verify_streams,
+    render_streams)
 
 
 def delete_old(folder):
@@ -136,7 +71,6 @@ def delete_old(folder):
 def render(folder, out, check=None, visuals='baked'):
     import mujoco
     import numpy as np
-    from cross_episode_sim.robot.cameras import ONBOARD_NEAR_CLIP_M
     from cross_episode_sim.robot.observations import render_onboard_observations
     rec = folder/'action_recording'
     m, baked_report = load_model(folder, visuals); d = mujoco.MjData(m)
@@ -162,34 +96,11 @@ def render(folder, out, check=None, visuals='baked'):
                 print(f'{folder.name} frame {i}: nav RGB mean abs diff {nav:.2f}, wrist RGB {wr:.2f} vs composite.mp4 '
                       f'(video compression alone gives ~1.5-2; the panel title bar adds a little)', flush=True)
         renderer.close(); return None
+    renderer.close()
     base = Path(os.path.realpath(folder)) if out is None else out
-    base.mkdir(parents=True, exist_ok=True)
-    dst = [base/name for name in STREAMS]
-    tmp = [x.with_name('.tmp_'+x.name) for x in dst]
-    start = time.monotonic()
-    nav_rgb, wrist_rgb = writer(tmp[0]), writer(tmp[2])
-    nav_depth, wrist_depth = DepthWriter(tmp[1]), DepthWriter(tmp[3])
-    try:
-        for i in range(n):
-            o = frame(i)
-            nav_rgb.append_data(o['navigation_rgb']); wrist_rgb.append_data(o['wrist_rgb'])
-            if i % DEPTH_EVERY == 0:
-                nav_depth.append(o['navigation_depth_m']); wrist_depth.append(o['wrist_depth_m'])
-    finally:
-        nav_rgb.close(); wrist_rgb.close(); nav_depth.close(); wrist_depth.close(); renderer.close()
-    for t, x in zip(tmp, dst):os.replace(t, x)
-    meta = dict(source=str(folder.resolve()), frames=n, fps=FPS, frame_time='frame i shows t = i/25 s of actions.npz',
-                files=list(STREAMS), rgb='H.264 yuv420p 640x480',
-                depth_fps=FPS//DEPTH_EVERY, depth_frames=(n+DEPTH_EVERY-1)//DEPTH_EVERY,
-                depth_frame_time=f'depth frame j = RGB frame {DEPTH_EVERY}j, t = j/{FPS//DEPTH_EVERY} s',
-                depth=f'FFV1 gray16le 640x480 lossless, uint16 millimetres (metres = value/{DEPTH_SCALE}), 0 = no return; '
-                      'read with scripts/rerender_onboard_videos.read_depth',
-                cameras=dict(nav='robot_0/navigation_cam', wrist='robot_0/wrist_cam'),
-                near_clip_m=ONBOARD_NEAR_CLIP_M, visuals=visuals, baked_visuals=baked_report,
-                scene='scene.xml + task_manifest.json (visuals/saved.py); model.mjb not needed',
-                physics=False, state_sampling='recorded qpos at the first physics step at or after each frame time',
-                wall_seconds=round(time.monotonic()-start, 1))
-    meta['verified_frames'] = verify_streams(base, meta)
+    meta = render_streams(m, T, Q, base, visuals=visuals, baked_visuals=baked_report,
+                          scene='scene.xml + task_manifest.json (visuals/saved.py); model.mjb not needed')
+    meta = dict(source=str(folder.resolve()), **meta)
     (base/'onboard_streams.json').write_text(json.dumps(meta, indent=2))
     return meta
 

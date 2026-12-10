@@ -65,7 +65,10 @@ def summarize(split_root):
             if not calls or not all(call.get('success') is True for call in calls):
                 continue
             report = read(folder / 'report.json', {})
-            video = folder / report['video']
+            from cross_episode_sim.recording.onboard_streams import episode_video
+            video = episode_video(folder, report)
+            if video is None:
+                continue
             try:
                 seconds = float(subprocess.check_output(['ffprobe', '-v', 'error', '-show_entries',
                     'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', str(video)], text=True))

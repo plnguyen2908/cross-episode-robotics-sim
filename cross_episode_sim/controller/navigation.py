@@ -104,7 +104,8 @@ class NavigationTransfer(DoorOperations, FridgeTransfer):
         self.gaze_samples = self.gaze_in_view = self.gaze_pan_saturated = 0
         self.gaze_worst = self.gaze_error_sum = 0.0
         mujoco.mj_forward(self.model, self.data)
-        self.head_writer = imageio.get_writer(
+        from cross_episode_sim.controller.base import NullVideoWriter
+        self.head_writer = NullVideoWriter() if not getattr(self, "running_video", True) else imageio.get_writer(
             str(self.output / "head_camera.mp4"), fps=args.video_fps,
             codec="libx264", pixelformat="yuv420p", output_params=["-movflags", "+faststart"],
         )

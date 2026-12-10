@@ -76,6 +76,8 @@ fixed room cameras for these panels. Preserve camera-mast collisions.
 Saved v4 episodes store the onboard cameras as separate time-aligned files (nav/wrist RGB at 25 fps, lossless
 metric nav/wrist depth at 5 fps) instead of `composite.mp4`/`head_camera.mp4`, and no `model.mjb`: episodes
 load from `scene.xml` + `task_manifest.json` (docs/onboard_streams.md). The 2×2 panel is assembled on demand.
+Datagen writes the same: the four streams after each successful episode, `action_recording/layout.json`
+(joint/actuator order, run-time settings) and `initial_state.npz`; never `model.mjb` or composite videos.
 
 ## Randomized composite generation — October 21, 2026
 

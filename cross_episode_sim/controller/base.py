@@ -258,6 +258,15 @@ def _profile(args):
 SHELF_SUFFIX = os.environ.get("FRIDGE_SHELF", "FridgeBodyMeshf017e276Receptacle2_2")
 
 
+
+class NullVideoWriter:
+    """Stands in for an imageio writer when a controller writes no running video."""
+    def append_data(self, frame):
+        pass
+
+    def close(self):
+        pass
+
 class FridgeTransfer:
     # Advance as soon as measured motion/release is ready (bounded by the old
     # fixed waits) and drop idle pauses from rendered videos. First used by
@@ -380,7 +389,9 @@ class FridgeTransfer:
             camera.elevation = -20
             camera.distance = distance
             camera.lookat[:] = lookat
-        self.writer = imageio.get_writer(
+        # Controllers with running_video False write no review video while running (household datagen
+        # renders the onboard streams from its recording afterwards, recording/onboard_streams.py).
+        self.writer = NullVideoWriter() if not getattr(self, "running_video", True) else imageio.get_writer(
             str(self.output / getattr(self, "video_filename", "fridge_transfer.mp4")), fps=args.video_fps,
             codec="libx264", pixelformat="yuv420p", output_params=["-movflags", "+faststart"],
         )

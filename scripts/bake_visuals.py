@@ -29,7 +29,7 @@ def episodes_of(dataset, splits):
     out = []
     for split in splits:
         out += [f for f in sorted((Path(dataset)/split/'batches').glob('*/*'))
-                if (f/'composite.mp4').exists() and (f/'action_recording/model.mjb').exists()]
+                if (f/'task_manifest.json').exists() and (f/'action_recording/actions.npz').exists()]
     return out
 
 
@@ -39,7 +39,7 @@ def collect(args):
     import mujoco
     from cross_episode_sim.visuals import baked
     from cross_episode_sim.visuals.bake_jobs import write_jobs
-    from cross_episode_sim.evaluation.articulated_scene import _rebuild
+    from cross_episode_sim.evaluation.articulated_scene import _rebuild, _saved, use_saved_mjb
     found = {}
 
     def callback(spec, model, scene):
@@ -47,13 +47,14 @@ def collect(args):
         found.update(n=n, missing=missing)
 
     try:
-        old = mujoco.MjModel.from_binary_path(str(ep/'action_recording/model.mjb'))
+        saved = mujoco.MjModel.from_binary_path(str(ep/'action_recording/model.mjb')) if use_saved_mjb(ep) else None
+        old = saved if saved is not None else _saved(ep)[0]   # recorded layout, plain visuals (no jobs)
         stats = {}
         with baked.collecting(callback):
             _rebuild(ep, old)                     # evaluation: all fixture joints, two-knob stove
             stats['eval'] = dict(found)
             from cross_episode_sim.visuals.saved import saved_layout_model
-            saved_layout_model(ep, old)           # offline renders: the saved model's own layout
+            saved_layout_model(ep, saved)         # offline renders: the recorded layout
             stats['saved'] = dict(found)
         return str(ep), stats
     except Exception as exc:  # noqa: BLE001 - report the real reason per episode

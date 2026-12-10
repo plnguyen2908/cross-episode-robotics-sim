@@ -34,6 +34,18 @@ history tool `agent_policy/history.stream_panel` serves it). Read depth with
   physics steps bit-identical to loading `model.mjb`.
 - `model.mjb` is still used where present; `CES_SCENE_SOURCE=scene` ignores it, `=mjb` requires it.
 
-Checkouts older than this change need `model.mjb` and cannot load the v4 episodes any more.
-Datagen (`env/household.py`) still writes `composite.mp4`, `head_camera.mp4` and `model.mjb`; convert new
-batches with the re-render script (`--in-place --delete-old`) until datagen writes the streams directly.
+## Datagen writes this format directly
+
+`env/household.py` (composite datagen) writes no `composite.mp4`, `head_camera.mp4` or `model.mjb` any more.
+After a successful episode it renders the four streams + `onboard_streams.json` from its own running model and
+`action_recording/actions.npz` (`recording/onboard_streams.render_episode_streams`, the same writer the re-render
+script uses); `report.json` names `nav_rgb.mp4` as the episode video. Failed attempts get no video.
+`action_recording/layout.json` records the running model's joint and actuator order, sizes and the run-time
+controller settings (base servo scale, soft finger pads, grip force, noslip, headlight), so
+`visuals/saved.saved_layout_model` rebuilds exactly that model from `scene.xml` (it checks names and sizes and
+raises on any difference). Episodes without `layout.json` (v4) use the v4 joint rule and `runtime_settings.V4`.
+Resume and duration counting accept `nav_rgb.mp4` when `report.json` still names the deleted `composite.mp4`
+(`recording/onboard_streams.episode_video`).
+
+Checkouts older than this change need `model.mjb` and cannot load the v4 episodes; the loader was ported
+(2026-12-09) to the eval trees `cross-episode-qwenmem-eval15` and `cross-episode-gptmem-eval9`.

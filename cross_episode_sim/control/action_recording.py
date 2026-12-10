@@ -5,6 +5,25 @@ import mujoco
 import numpy as np
 
 
+def recorded_layout(c):
+    """Joint and actuator order of the running model and the run-time controller settings applied to it
+    (controller/runtime_settings.ControllerSettings), so visuals/saved.saved_layout_model can rebuild exactly
+    this model from scene.xml."""
+    m=c.model
+    names=lambda n,get:[get(i).name for i in range(n)]
+    grip=m.actuator(c.profile.namespace+c.profile.gripper_actuator).id
+    fingers=[g for g in range(m.ngeom) if c.embodiment.is_finger(m.body(m.geom_bodyid[g]).name)
+             and (m.geom_contype[g] or m.geom_conaffinity[g])]
+    settings=dict(base_servo_scale=float(getattr(c.args,'base_servo_scale',1.)),
+                  soft_finger=bool(fingers) and all(int(m.geom_condim[g])==6 for g in fingers),
+                  grip_force=float(m.actuator_forcerange[grip,1]),
+                  noslip_iterations=int(m.opt.noslip_iterations),
+                  headlight_ambient=float(m.vis.headlight.ambient[0]))
+    return dict(joints=names(m.njnt,m.joint),actuators=names(m.nu,m.actuator),
+                nq=int(m.nq),nv=int(m.nv),nu=int(m.nu),na=int(m.na),nmocap=int(m.nmocap),neq=int(m.neq),
+                robot=c.profile.name,namespace=c.profile.namespace,controller_settings=settings)
+
+
 class ActionRecording:
     def __init__(self, output):
         self.output=output/'action_recording'
@@ -14,7 +33,9 @@ class ActionRecording:
     def sample(self,c):
         if not self.initialized:
             self.output.mkdir(parents=True,exist_ok=True)
-            mujoco.mj_saveModel(c.model,str(self.output/'model.mjb'),None)
+            # No compiled model.mjb (user, 2026-12-09): the episode is scene.xml + task_manifest.json plus this
+            # recording; layout.json names the joint/actuator order qpos and ctrl index and the run-time settings.
+            (self.output/'layout.json').write_text(json.dumps(recorded_layout(c),indent=2))
             kind=mujoco.mjtState.mjSTATE_INTEGRATION
             state=np.empty(mujoco.mj_stateSize(c.model,kind))
             mujoco.mj_getState(c.model,c.data,state,kind)
