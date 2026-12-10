@@ -98,7 +98,11 @@ def render(folder, out, check=None, visuals='baked'):
         renderer.close(); return None
     renderer.close()
     base = Path(os.path.realpath(folder)) if out is None else out
-    meta = render_streams(m, T, Q, base, visuals=visuals, baked_visuals=baked_report,
+    options = {}
+    if (rec/'layout.json').exists() and json.loads((rec/'layout.json').read_text())['robot'] == 'linearbot':
+        from cross_episode_sim.linearbot.rendering import render_options
+        options = render_options(m)
+    meta = render_streams(m, T, Q, base, **options, visuals=visuals, baked_visuals=baked_report,
                           scene='scene.xml + task_manifest.json (visuals/saved.py); model.mjb not needed')
     meta = dict(source=str(folder.resolve()), **meta)
     (base/'onboard_streams.json').write_text(json.dumps(meta, indent=2))

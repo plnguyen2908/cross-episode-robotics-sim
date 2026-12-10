@@ -2,6 +2,7 @@
 import argparse
 import importlib
 import json
+import sys
 from pathlib import Path
 
 from tqdm import tqdm
@@ -10,6 +11,9 @@ from .library import CurrentConfig, HistoryConfig, create_current, create_histor
 
 
 def main():
+    if sys.argv[1:2] == ['linearbot']:
+        from .linearbot import main as generate_linearbot
+        return generate_linearbot(sys.argv[2:])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('kind', choices=('history', 'current'))
     parser.add_argument('--config', type=Path, required=True)

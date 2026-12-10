@@ -34,6 +34,12 @@ def saved_layout_model(source, old=None):
     manifest = json.loads((source/'task_manifest.json').read_text())
     layout_file = source/'action_recording/layout.json'
     layout = json.loads(layout_file.read_text()) if layout_file.exists() else None
+    if layout and layout['robot'] == 'linearbot':
+        from cross_episode_sim.linearbot.house import house_model, validate_layout
+        from cross_episode_sim.robot.linearbot_assets import linearbot_asset_dir
+        model, info = house_model(source, linearbot_asset_dir(), baked=True)
+        validate_layout(model, layout)
+        return model, dict(baked_visuals=info, controller_settings='LinearBot asset and recorded layout')
     keep = saved_joint_bodies(manifest)
     free = [b['body'] for b in manifest['bindings']]
     dynamic = list(dict.fromkeys(free + list(manifest.get('dynamic_fixtures', []))))

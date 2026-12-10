@@ -55,3 +55,11 @@ Resume and duration counting accept `nav_rgb.mp4` when `report.json` still names
 
 Checkouts older than this change need `model.mjb` and cannot load the v4 episodes; the loader was ported
 (2026-12-09) to the eval trees `cross-episode-qwenmem-eval15` and `cross-episode-gptmem-eval9`.
+
+## LinearBot house episodes
+
+The LinearBot oracle pilots use the same recording and stream encoders. The native lift camera maps to
+`nav`, and the two physical wrist cameras map to `left_wrist` and `right_wrist`. Each prefix has its own
+`_rgb.mp4` and `_depth.mkv` with the timing above. See [the house datagen commands](../examples/linearbot/README.md#two-room-house-datagen).
+The LinearBot asset and the episode's XML, door states, manifest and recorded layout suffice to rebuild
+the simulation. Recordings sample every 2 ms, including between the robot's 50 Hz control updates.

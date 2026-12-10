@@ -11,7 +11,7 @@ import json
 import os
 import time
 from pathlib import Path
-from types import SimpleNamespace
+from contextlib import ExitStack
 
 import numpy as np
 
@@ -75,54 +75,66 @@ def packets(path):
 
 def verify_streams(base, meta):
     """Frame counts of the four files match the recording (raises otherwise)."""
-    want = {'nav_rgb.mp4': meta['frames'], 'wrist_rgb.mp4': meta['frames'],
-            'nav_depth.mkv': meta['depth_frames'], 'wrist_depth.mkv': meta['depth_frames']}
+    want = {name: meta['depth_frames'] if name.endswith('_depth.mkv') else meta['frames']
+            for name in meta.get('files', STREAMS)}
     got = {name: packets(Path(base)/name) for name in want}
     if got != want:
         raise RuntimeError(f'{Path(base).name}: stream frame counts {got} != {want}')
     return got
 
 
-def render_streams(model, times, qpos, out, *, namespace='robot_0/', visuals=None, baked_visuals=None, scene=None):
+def render_streams(model, times, qpos, out, *, namespace='robot_0/', visuals=None, baked_visuals=None, scene=None, cameras=None, scene_option=None):
     """Write the four streams + onboard_streams.json into ``out`` from recorded (time, qpos) samples.
 
     ``model`` must have the recorded layout (qpos indexes it). Frame i shows the first sample at or after
     t = i/25 s. Uses its own MjData and renderer; returns the metadata written."""
     import mujoco
-    from cross_episode_sim.robot.cameras import ONBOARD_NEAR_CLIP_M
-    from cross_episode_sim.robot.observations import render_onboard_observations, onboard_scene_option
+    from cross_episode_sim.robot.cameras import ONBOARD_NEAR_CLIP_M, set_onboard_near_clip
+    from cross_episode_sim.robot.observations import onboard_scene_option
     T, Q = np.asarray(times, float), np.asarray(qpos, float)
     if Q.ndim != 2 or Q.shape[1] != model.nq or len(T) != len(Q) or not len(T):
         raise ValueError(f'recorded qpos {Q.shape} does not match the model (nq={model.nq}) / {len(T)} times')
     out = Path(out); out.mkdir(parents=True, exist_ok=True)
     d = mujoco.MjData(model)
     n = int(np.floor(T[-1]*FPS+1e-6))+1
-    opt = onboard_scene_option()
-    profile = SimpleNamespace(namespace=namespace)
-    dst = [out/name for name in STREAMS]
+    opt = onboard_scene_option() if scene_option is None else scene_option
+    cameras = cameras or dict(nav=namespace+'navigation_cam', wrist=namespace+'wrist_cam')
+    for camera in cameras.values():
+        model.camera(camera)
+    set_onboard_near_clip(model)
+    files = [stem+ext for stem in cameras for ext in ('_rgb.mp4', '_depth.mkv')]
+    dst = [out/name for name in files]
     tmp = [x.with_name('.tmp_'+x.name) for x in dst]
     start = time.monotonic()
-    renderer = mujoco.Renderer(model, height=HEIGHT, width=WIDTH)
-    nav_rgb, wrist_rgb = rgb_writer(tmp[0]), rgb_writer(tmp[2])
-    nav_depth, wrist_depth = DepthWriter(tmp[1]), DepthWriter(tmp[3])
-    try:
+    with ExitStack() as stack:
+        renderer = stack.enter_context(mujoco.Renderer(model, height=HEIGHT, width=WIDTH))
+        writers = {}
+        for j, stem in enumerate(cameras):
+            rgb = rgb_writer(tmp[2*j])
+            stack.callback(rgb.close)
+            depth = DepthWriter(tmp[2*j+1])
+            stack.callback(depth.close)
+            writers[stem] = rgb, depth
         for i in range(n):
             k = min(int(np.searchsorted(T, i/FPS-1e-9)), len(T)-1)
             d.qpos[:] = Q[k]; d.qvel[:] = 0; d.time = T[k]; mujoco.mj_forward(model, d)
-            o = render_onboard_observations(renderer, d, profile, opt)
-            nav_rgb.append_data(o['navigation_rgb']); wrist_rgb.append_data(o['wrist_rgb'])
-            if i % DEPTH_EVERY == 0:
-                nav_depth.append(o['navigation_depth_m']); wrist_depth.append(o['wrist_depth_m'])
-    finally:
-        nav_rgb.close(); wrist_rgb.close(); nav_depth.close(); wrist_depth.close(); renderer.close()
+            for stem, camera in cameras.items():
+                rgb, depth = writers[stem]
+                renderer.disable_depth_rendering()
+                renderer.update_scene(d, camera=camera, scene_option=opt)
+                rgb.append_data(renderer.render())
+                if i % DEPTH_EVERY == 0:
+                    renderer.enable_depth_rendering()
+                    renderer.update_scene(d, camera=camera, scene_option=opt)
+                    depth.append(renderer.render())
     for t, x in zip(tmp, dst):os.replace(t, x)
     meta = dict(frames=n, fps=FPS, frame_time='frame i shows t = i/25 s of actions.npz',
-                files=list(STREAMS), rgb=f'H.264 yuv420p {WIDTH}x{HEIGHT}',
+                files=files, rgb=f'H.264 yuv420p {WIDTH}x{HEIGHT}',
                 depth_fps=FPS//DEPTH_EVERY, depth_frames=(n+DEPTH_EVERY-1)//DEPTH_EVERY,
                 depth_frame_time=f'depth frame j = RGB frame {DEPTH_EVERY}j, t = j/{FPS//DEPTH_EVERY} s',
                 depth=f'FFV1 gray16le {WIDTH}x{HEIGHT} lossless, uint16 millimetres (metres = value/{DEPTH_SCALE}), '
                       '0 = no return; read with cross_episode_sim.recording.onboard_streams.read_depth',
-                cameras=dict(nav=namespace+'navigation_cam', wrist=namespace+'wrist_cam'),
+                cameras=cameras,
                 near_clip_m=ONBOARD_NEAR_CLIP_M, visuals=visuals, baked_visuals=baked_visuals, scene=scene,
                 physics=False, state_sampling='recorded qpos at the first physics step at or after each frame time',
                 wall_seconds=round(time.monotonic()-start, 1))
