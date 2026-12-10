@@ -48,9 +48,10 @@ def house_model(episode, robot_dir, *, baked=False):
 
 
 class HouseSkills(LinearBotSkillInterface):
-    def __init__(self, episode, model, out):
+    def __init__(self, episode, model, out, *, bowl_hand="both"):
         from cross_episode_sim.control.action_recording import ActionRecording
 
+        self.bowl_hand = bowl_hand
         self.rec = ActionRecording(out)
         self.profile = SimpleNamespace(name="linearbot", namespace=NS, gripper_actuator="joint7_R_act")
         self.embodiment = SimpleNamespace(is_finger=lambda name: name.startswith(NS + "tip_"))
@@ -83,6 +84,8 @@ class HouseSkills(LinearBotSkillInterface):
                 "left": (xoff, 0, bounds[1][2] - 0.012),
                 "right": (bounds[1][0] - 0.008, 0, bounds[1][2] - 0.012),
             }
+            if item["category"] == "bowl" and bowl_hand == "right":
+                handles[item["body"]]["any"] = handles[item["body"]]["right"]
         super().__init__(
             self.cfg["task"], None, prepared=(model, {}, {}, handles), base_pose=self.manifest["robot_spawn"]
         )
@@ -199,8 +202,10 @@ class HouseSkills(LinearBotSkillInterface):
 
     def transfer(self, i, target, room, source="kitchen", slot="dining"):
         body = i["body"]
-        hand = "both" if i["category"] == "bowl" else "right"
-        self.dock_house(self.xyz(body), source, hand)
+        hand = self.bowl_hand if i["category"] == "bowl" else "right"
+        # Line up the right shoulder with the outside rim before the single-arm pick.
+        shift = 0.12 if i["category"] == "bowl" and hand == "right" else None
+        self.dock_house(self.xyz(body), source, hand, lateral_shift=shift)
         self.pick(body, hand=hand)
         self.dock_house(target, room, hand)
         for side, held in self.held.items():
@@ -367,15 +372,22 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--robot-dir", type=Path, default=os.getenv("CES_LINEARBOT_DIR"))
     parser.add_argument("--no-video", action="store_true", help="Physics-only development run")
+    parser.add_argument(
+        "--bowl-hand", choices=("right", "both"), default="both", help="Hand assignment for Set Table bowl transfers"
+    )
     args = parser.parse_args()
     if not args.robot_dir:
         parser.error("Supply --robot-dir or CES_LINEARBOT_DIR")
     args.output.mkdir(parents=True, exist_ok=False)
     model, _ = house_model(args.episode, args.robot_dir)
-    raise SystemExit(0 if run_house(args.episode, model, args.output, not args.no_video, args.robot_dir) else 1)
+    raise SystemExit(
+        0
+        if run_house(args.episode, model, args.output, not args.no_video, args.robot_dir, bowl_hand=args.bowl_hand)
+        else 1
+    )
 
 
-def run_house(episode, model, out, video, robot_dir):
+def run_house(episode, model, out, video, robot_dir, *, bowl_hand="both"):
     for name in (
         "scene.xml",
         "room_doors.json",
@@ -389,7 +401,7 @@ def run_house(episode, model, out, video, robot_dir):
     manifest = read(episode / "task_manifest.json")
     manifest["robot"] = "linearbot"
     (out / "task_manifest.json").write_text(json.dumps(manifest, indent=2))
-    s = HouseSkills(episode, model, out)
+    s = HouseSkills(episode, model, out, bowl_hand=bowl_hand)
     error = None
     try:
         s.run()

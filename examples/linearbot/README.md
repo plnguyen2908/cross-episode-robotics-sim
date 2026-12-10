@@ -5,7 +5,7 @@ The LinearBot version has explicit hand selection. The original Franka skills us
 ## Two-room house datagen
 
 Run an oracle LinearBot episode using the objects, furniture and open kitchen–dining doorway of a saved house.
-Set Table uses both hands on each bowl and the right hand for each cup. Warm Two Pots uses the right gripper
+Set Table uses both hands on each bowl by default. With `--bowl-hand right`, the right gripper pinches the outside rim, carries the bowl through the doorway, and releases it on the dining table. Cups use the right gripper in both versions. Warm Two Pots uses the right gripper
 to transfer the vessels and rotate the two native burner knobs. The private household scorer checks the final
 object supports, exact requested contents and empty hands. The stove task also checks heating time, distinct
 burners and their final switch states.
