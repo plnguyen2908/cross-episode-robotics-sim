@@ -23,6 +23,16 @@ nearby occluders, never file paths, so the same cache works on any machine.
 ``scripts/bake_visuals.py`` fills it with Blender. Geoms without a bake keep
 the plain look; the build report counts both. ``CES_VISUALS=plain`` turns the
 whole feature off.
+
+Light bake (demo100 v3 scenes, user 2026-12-18 "adopt the fuller bake"): scenes with per-room ceiling lights
+(``v3_ceiling_<room>``) get their static house boxes (walls, floors, counters, cabinets) baked with Cycles diffuse
+light from those lights under the closed ceiling instead of AO alone, so floors darken under and around furniture
+and light falls off towards walls and corners. Keys of these overlays cover the whole scene's static geometry and
+lights (one bake per furnished scene, ~10 min on one GPU, serialised per scene only). Meshes, moving parts and
+loose objects keep their AO bakes. With the light bake applied the live lights change to match it (ambient 0.50
+instead of 0.70, ceiling lights 0.25 instead of 0.08, no faint reflections) and every floor-standing furniture
+piece gets a soft contact-shadow decal. Always on for these scenes (user
+2026-12-19: made default, the old AO-only switch was removed).
 """
 import hashlib
 import json
@@ -45,6 +55,10 @@ HOUSE_AO_DISTANCE = .45
 PART_AO_DISTANCE = .25   # doors, drawer boxes: occluded only by their own body
 OVERLAY_LIFT = .55   # darkest overlay keeps 55% of the light
 SUBDIVIDE_MAX_FACES = 6000
+LIGHT_BAKE_VERSION = 2
+LIGHT = dict(samples=256, sky=.03, light_size=.5, light_energy=400., sigma=3., percentile=90, lift=.55, gamma=.5, px_per_m=48)
+LIGHT_AMBIENT, LIGHT_CEILING = .5, .25           # live lights once the light bake is applied (trial 2026-12-17: .35)
+CONTACT_SHADOW = 'contact_shadow'
 _MESH, _BOX = int(mujoco.mjtGeom.mjGEOM_MESH), int(mujoco.mjtGeom.mjGEOM_BOX)
 _RGB = int(mujoco.mjtTextureRole.mjTEXROLE_RGB)
 
@@ -108,6 +122,8 @@ class _Scene:
         for j in range(model.njnt):
             if model.jnt_type[j] == mujoco.mjtJoint.mjJNT_FREE:
                 self.free_root.add(int(model.jnt_bodyid[j]))
+        self.ceiling_lights = [i for i in range(model.nlight) if (model.light(i).name or '').startswith('v3_ceiling_')]
+        self.light = bool(self.ceiling_lights)
 
     def texture(self, g):
         """(texture id, content digest, texrepeat, texuniform) of the geom's 2D RGB texture, or None."""
@@ -236,9 +252,22 @@ class _Scene:
                 out[g] = (c - ext, c + ext)
         return out
 
+    def light_setup(self):
+        """Ceiling lights and ceiling rectangles of a v3 scene, in the world frame."""
+        m, d = self.m, self.d
+        mujoco.mj_camlight(m, d)          # mj_kinematics leaves light_xpos at zero
+        lights = [dict(name=m.light(i).name, pos=list(map(float, d.light_xpos[i]))) for i in self.ceiling_lights]
+        ceiling = []
+        for g in range(m.ngeom):
+            if (m.geom(g).name or '').startswith('v3_ceiling_') and m.geom_type[g] == int(mujoco.mjtGeom.mjGEOM_PLANE):
+                (x, y, z), (hx, hy) = d.geom_xpos[g], m.geom_size[g][:2]
+                ceiling.append([float(x-hx), float(y-hy), float(x+hx), float(y+hy), float(z)])
+        return lights, ceiling
+
     def jobs(self):
         m = self.m
-        cand = [g for g in range(m.ngeom) if self.visible(g) and not is_copy(m.geom(g).name)]
+        cand = [g for g in range(m.ngeom) if self.visible(g) and not is_copy(m.geom(g).name)
+                and not (m.geom(g).name or '').startswith(CONTACT_SHADOW)]
         occl = [g for g in cand if not self.is_robot(g) and not self.loose(g)
                 and m.geom_type[g] in (_MESH, _BOX, int(mujoco.mjtGeom.mjGEOM_CYLINDER), int(mujoco.mjtGeom.mjGEOM_CAPSULE))]
         boxes = self.aabbs(occl)
@@ -248,6 +277,27 @@ class _Scene:
             job = self.mesh_job(g) if t == _MESH else self.box_job(g, boxes) if t == _BOX else None
             if job:
                 out.append(job)
+        if self.light:
+            # one light bake per scene: every static house box, keyed by the whole scene's static geometry + lights
+            self.light_occluders = [g for g in occl if self.static(g)]
+            lights, ceiling = self.light_setup()
+            scene_key = _digest(LIGHT_BAKE_VERSION, sorted(LIGHT.items()), lights, ceiling,
+                                sorted((self.occluder(g) for g in self.light_occluders), key=repr))
+            self.light_key = scene_key
+            for j in out:
+                g = j['geom']
+                if j['kind'] == 'box' and j['frame'] == 'world' and not any(
+                        k in (m.geom(g).name or '') + '|' + (m.body(int(m.geom_bodyid[g])).name or '')
+                        for k in ('win_glass', 'curtain')):   # glass/curtains stay AO (trial: lit looked grey)
+                    # drop the face that points down in the WORLD (the AO path drops local -z, which on a rotated
+                    # wall is one of its two big faces: that side then had no overlay and stayed white)
+                    R = self.d.geom_xmat[g].reshape(3, 3); drop = None
+                    if j['drop_bottom']:
+                        ax = int(np.argmax(np.abs(R[2]))); drop = [ax, -1 if R[2, ax] > 0 else 1]
+                    j['drop_face'] = drop
+                    j['key'] = _digest(LIGHT_BAKE_VERSION, 'box-light', scene_key, tuple(np.round(m.geom_size[g], 5)),
+                                       tuple(np.round(self.d.geom_xpos[g], 4)), tuple(np.round(R.ravel(), 4)), drop)
+                    j['light'] = True
         return out
 
 
@@ -415,12 +465,96 @@ def apply_baked_visuals(spec, model, cache=None):
                            mass=0, density=0, rgba=model.geom_rgba[g])
         sg.group = 3
         applied['mesh'] += 1
+    light = None
+    if scene.light and any(j.get('light') and j['key'] in where for j in boxes):
+        light = _apply_light_look(spec, model, scene)
     if skipped:
         warnings.warn(f'Baked visuals: {skipped} bakes skipped to stay under {MATERIAL_LIMIT} materials',
                       RuntimeWarning, stacklevel=2)
     return dict(mode='baked', cache=str(cache), applied=sum(applied.values()), applied_by_kind=applied,
                 missing=sum(missing.values()), missing_by_kind=missing, skipped_material_limit=skipped, baked_now=on_demand,
-                materials_added=len(materials)+len(atlases))
+                materials_added=len(materials)+len(atlases), light_bake=light)
+
+
+def _contact_shadow(tris, cell=.01, pad=.18, h0=.18, a0=.9):
+    """Soft contact shadow modelled from an object's own geometry (user 2026-12-21: rectangles look fake).
+
+    tris: (n, 3, 3) world triangles of the object's visible meshes. Every floor cell gets the height of the lowest
+    surface above it (top-down raster); occlusion falls off with that height (legs on the floor: dark spots; a
+    shelf 10 cm up: a soft shadow; parts higher than ~0.6 m: none), then two blurs give the penumbra.
+    Returns (RGBA image, centre xy, half size xy) of a decal in world axes, or None.
+    """
+    import cv2
+    tris = tris[tris[..., 2].min(1) < .6]
+    if not len(tris):
+        return None
+    lo = tris[..., :2].reshape(-1, 2).min(0) - pad; hi = tris[..., :2].reshape(-1, 2).max(0) + pad
+    cell = max(cell, float(np.max(hi - lo)) / 512)
+    w, h = (np.ceil((hi - lo) / cell)).astype(int)
+    height = np.full((h, w), np.inf, np.float32)
+    zmin = tris[..., 2].min(1)
+    for t in np.argsort(-zmin):                      # high first; lower surfaces overwrite
+        px = np.round((tris[t, :, :2] - lo) / cell).astype(np.int32)
+        cv2.fillConvexPoly(height, px, float(max(zmin[t], 0.0)))
+    occ = np.where(np.isfinite(height), a0 * np.exp(-np.minimum(height, 10) / h0), 0).astype(np.float32)
+    # penumbra: contact shadows spill a few cm past the base (first check: a lamp base hid its whole shadow)
+    s1, s2 = .03 / cell, .10 / cell
+    occ = .5 * cv2.GaussianBlur(occ, (0, 0), s1) + .5 * cv2.GaussianBlur(occ, (0, 0), s2)
+    img = np.zeros((h, w, 4), np.uint8); img[..., 3] = np.clip(occ * 255, 0, 255).astype(np.uint8)
+    return img[::-1], (lo + hi) / 2, (hi - lo) / 2   # image row 0 = +y edge
+
+
+def _apply_light_look(spec, model, scene):
+    """Live lights matched to the light bake, and soft contact shadows under floor-standing furniture."""
+    for light in spec.lights:
+        if light.name == 'v3_key':
+            light.ambient = np.asarray(light.ambient)/max(np.max(light.ambient), 1e-6)*LIGHT_AMBIENT
+        elif light.name.startswith('v3_ceiling_'):
+            light.diffuse = np.asarray(light.diffuse)/max(np.max(light.diffuse), 1e-6)*LIGHT_CEILING
+    for mt in spec.materials:
+        if mt.reflectance < .2:
+            mt.reflectance = 0
+    if any(mt.name.startswith(CONTACT_SHADOW) for mt in spec.materials):
+        return dict(decals=0)
+    m, d = model, scene.d
+
+    def top(b):
+        while m.body_parentid[b] != 0:
+            b = int(m.body_parentid[b])
+        return b
+    tris = {}
+    for g in range(m.ngeom):
+        # visible geoms only (hidden originals under a reskin used to stretch and shift the shadow)
+        if not scene.visible(g) or m.geom_type[g] != _MESH or not scene.static(g) or is_copy(m.geom(g).name):
+            continue
+        n = m.body(top(int(m.geom_bodyid[g]))).name or ''
+        if not n.startswith(('v3_', 'wp_')) or n.startswith(('v3_art', 'v3_skirt', 'v3_win', 'v3_curtain', 'v3_dressing',
+                                                             'v3_ceiling', 'v3_fixture', 'v3_rug')):
+            continue
+        i = int(m.geom_dataid[g]); va, vn = m.mesh_vertadr[i], m.mesh_vertnum[i]
+        v = m.mesh_vert[va:va+vn] @ d.geom_xmat[g].reshape(3, 3).T + d.geom_xpos[g]
+        f = m.mesh_face[m.mesh_faceadr[i]:m.mesh_faceadr[i]+m.mesh_facenum[i]]
+        tris.setdefault(n, []).append(v[f])
+    k = 0
+    for n, parts in tris.items():
+        t = np.concatenate(parts)
+        if t[..., 2].min() > .02:                     # only things standing on the floor
+            continue
+        shadow = _contact_shadow(t)
+        if shadow is None:
+            continue
+        img, c, half = shadow
+        name = f'{CONTACT_SHADOW}_{k}'
+        tex = spec.add_texture(name=name, type=mujoco.mjtTexture.mjTEXTURE_2D, width=img.shape[1], height=img.shape[0],
+                               nchannel=4)
+        tex.data = img.tobytes()
+        mt = spec.add_material(name=name, rgba=[1, 1, 1, OVERLAY_ALPHA], specular=0, shininess=0, reflectance=0)
+        mt.textures[_RGB] = name
+        spec.worldbody.add_geom(name=name, type=mujoco.mjtGeom.mjGEOM_BOX, size=[half[0], half[1], .0003],
+                                pos=[c[0], c[1], .0012], material=name, contype=0, conaffinity=0, group=1,
+                                mass=0, density=0)
+        k += 1
+    return dict(decals=k, ambient=LIGHT_AMBIENT, ceiling=LIGHT_CEILING)
 
 
 def sync_baked_colors(model):

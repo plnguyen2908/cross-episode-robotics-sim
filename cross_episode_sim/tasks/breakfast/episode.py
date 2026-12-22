@@ -465,6 +465,18 @@ class BreakfastEpisode(CrossRoomManipulation):
                 shift = (np.asarray(other['destination_position']) -
                          self.data.body(other['body']).xpos)
                 obstacles.append((olo + shift, ohi + shift))
+        # demo100 2026-12-13: support rays only see the support slab, so a countertop coffee machine was invisible and
+        # the lowered bowl hit it on every house-4 counter dock (Franka Lunch Cleanup 0, Breakfast Reset 1). Treat
+        # appliances standing on this support as occupied footprints.
+        import re
+        for body in range(self.model.nbody):
+            name = self.model.body(body).name
+            if self.model.body_parentid[body] != 0 or not re.match(
+                    r'(coffee_machine|toaster|knife_block|paper_towel|blender|kettle|stand_mixer|microwave)_', name):
+                continue
+            olo, ohi = bounds(self.model, self.data, name)
+            if olo[2] <= high[2]+.05 and ohi[2] > high[2] and np.all(olo[:2] < high[:2]) and np.all(ohi[:2] > low[:2]):
+                obstacles.append((olo, ohi))
 
         groups = self.model.geom_group.copy()
         try:

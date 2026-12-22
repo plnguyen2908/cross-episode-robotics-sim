@@ -188,7 +188,7 @@ def verify_episode(env, config):
         fixed = json.loads((env.output/'fixed_house.json').read_text())
         index = config['scene']['start_room_index']
         room = env.manifest['room_graph']['rooms'][index]
-        extra = dict(fixed_house_matches=digest(env.output/'static_native_scene.xml') == fixed['house_id'],
+        extra = dict(fixed_house_matches=digest(env.output/'static_native_scene.xml') == fixed.get('modified_house_id', fixed['house_id']),
                      starts_in_requested_room=bool(Polygon(room['floor_polygon']).covers(Point(start[:2]))))
         result.update(extra, start_room_index=index, start_room=room['name'], house_id=fixed['house_id'])
         scene_identity = dict(house_id=fixed['house_id'], start=np.round(start, 3).tolist(),

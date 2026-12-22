@@ -96,6 +96,20 @@ def add_prop(root, output, role, item, variant):
             pose[:3,:3] = Rotation.from_euler('z',yaw,degrees=True).as_matrix() @ np.diag([1.,-1.,-1.])
             pose[:3,3] = np.array([0,0,.057])*scale
             candidates.append(pose)
+    elif item.get('shape') == 'tray':
+        # demo100 v3 (user 2026-12-16): flat serving tray carried with both arms. Floor 40 x 28 cm.
+        # User 2026-12-20: no handle tabs (looked like the old basket), higher walls instead: 7 cm walls, and the
+        # two-arm carry pinches the two short end walls (side_x) from above, jaws across the wall thickness.
+        color = {'wood': '.55 .38 .22 1', 'black': '.12 .12 .13 1'}[item.get('color', 'wood')]
+        box('floor', [0,0,.006], [.20,.14,.006], color, .25)
+        for sign in (-1,1):
+            box('side_x'+str(sign), [sign*.196,0,.035], [.005,.14,.035], color, .04)
+            box('side_y'+str(sign), [0,sign*.136,.035], [.191,.005,.035], color, .05)
+            for depth in (.02,.03):
+                pose=np.eye(4)
+                pose[:3,:3]=np.diag([1.,-1.,-1.])
+                pose[:3,3]=np.array([sign*.196,0,.07-depth])*scale
+                candidates.append(pose)
     else:
         color = {'purple': '.30 .18 .42 1', 'orange': '.85 .48 .10 1',
                  'blue': '.12 .3 .8 1', 'yellow': '.85 .72 .12 1'}[item['color']]
@@ -126,7 +140,7 @@ def add_prop(root, output, role, item, variant):
     asset_body=deepcopy(body);asset_body.set('pos','0 0 0')
     ET.SubElement(asset_root,'worldbody').append(asset_body)
     ET.ElementTree(asset_root).write(model_path)
-    asset='authored/'+item['category'] if not item.get('snack_model') else 'robocasa/'+item['snack_model']
+    asset=('authored/tray' if item.get('shape')=='tray' else 'authored/'+item['category']) if not item.get('snack_model') else 'robocasa/'+item['snack_model']
     return dict(body=name,asset=asset,key=name,
         grasp_path=str(path.resolve()),setup={'object_scale':[scale]*3,'source':'authored',
             'asset':asset,'model_xml':str(model_path.resolve())},recording=str(output),

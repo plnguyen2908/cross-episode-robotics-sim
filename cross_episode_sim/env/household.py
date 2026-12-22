@@ -236,7 +236,9 @@ class CompositeController(ContainedPayloadMixin,BreakfastEpisode):
             # The allocator's slot is a navigation hint, not a reach constraint.
             old_search=getattr(self,'_search_whole_placement_surface',False)
             old_rank=getattr(self,'_placement_rank_from_dock',False)
-            if room == 'dining':
+            # demo100 2026-12-13: the house-4 counter's allocator slot was unreachable from every dock (Franka
+            # Breakfast Reset 1, Lunch Cleanup 0); goals accept any supported counter spot, so search it like the table.
+            if room in ('dining', 'kitchen'):
                 self._search_whole_placement_surface=True
                 self._placement_rank_from_dock=True
             try:

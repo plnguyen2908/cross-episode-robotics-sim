@@ -17,7 +17,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 BLENDER_SCRIPTS = REPO/'scripts'/'blender'
 OVERLAY_PX_PER_M = {'world': 48, 'body': 256}
-_DEFAULT_BLENDER = '/nobackup/le/cross-episode-blender-render/.venv-render/bin/python'
+# Python with bpy (pip install bpy). Without one, scene parts missing from the bake cache stay unbaked.
+_DEFAULT_BLENDER = str(REPO/'.venv-render'/'bin'/'python')
 
 
 def blender_python():
@@ -73,6 +74,13 @@ def write_jobs(scene, model, cache, work, jobs=None):
                 tmp.rename(d)
             except OSError:   # another worker wrote the same job
                 shutil.rmtree(tmp, ignore_errors=True)
+        elif job.get('light'):
+            g = job['geom']
+            groups.setdefault('light', dict(frame='world', boxes=[], near=set(scene.light_occluders), light=True))
+            groups['light']['boxes'].append(dict(key=job['key'], size=model.geom_size[g].tolist(),
+                                                 pos=list(map(float, scene.d.geom_xpos[g])),
+                                                 mat=list(map(float, scene.d.geom_xmat[g])), drop_bottom=False,
+                                                 drop_face=job['drop_face']))
         else:
             g = job['geom']
             gk = 'world' if job['frame'] == 'world' else f'body{int(model.geom_bodyid[g])}'
@@ -86,9 +94,14 @@ def write_jobs(scene, model, cache, work, jobs=None):
             groups[gk]['near'] |= set(job['near'])
     for grp in groups.values():
         occ = [occluder_entry(scene, o, grp['frame']) for o in sorted(grp['near'])]
-        out = dict(frame=grp['frame'], offset=baked.OVERLAY_OFFSET,
-                   ao_distance=baked.HOUSE_AO_DISTANCE if grp['frame'] == 'world' else baked.PART_AO_DISTANCE,
-                   px_per_m=OVERLAY_PX_PER_M[grp['frame']], lift=baked.OVERLAY_LIFT, boxes=grp['boxes'], occluders=occ)
+        if grp.get('light'):
+            lights, ceiling = scene.light_setup()
+            out = dict(baked.LIGHT, mode='light', frame='world', offset=baked.OVERLAY_OFFSET, boxes=grp['boxes'],
+                       occluders=occ, lights=lights, ceiling=ceiling)
+        else:
+            out = dict(frame=grp['frame'], offset=baked.OVERLAY_OFFSET,
+                       ao_distance=baked.HOUSE_AO_DISTANCE if grp['frame'] == 'world' else baked.PART_AO_DISTANCE,
+                       px_per_m=OVERLAY_PX_PER_M[grp['frame']], lift=baked.OVERLAY_LIFT, boxes=grp['boxes'], occluders=occ)
         name = baked._digest(sorted(b['key'] for b in grp['boxes']))
         p = work/'overlays'/f'{name}.json'; p.parent.mkdir(parents=True, exist_ok=True)
         if not p.exists():
@@ -127,30 +140,41 @@ def run_blender(script, jobs, cache, gpus, blender, log_dir):
 
 
 def bake_missing(scene, model, cache, jobs):
-    """Bake this scene's missing keys now (one Blender worker, serialised across processes by a cache lock)."""
+    """Bake this scene's missing keys now (one Blender worker). AO parts are serialised across processes by one cache
+    lock (scenes share parts); a scene's light bake only by a lock of its own, so different scenes light-bake in
+    parallel on their own GPUs (CUDA_VISIBLE_DEVICES of the caller)."""
     import warnings
     blender = blender_python()
     if blender is None:
         warnings.warn('Baked visuals: no Blender Python (CES_BLENDER_PYTHON) to bake new geometry; it stays plain',
                       RuntimeWarning, stacklevel=3)
         return dict(baked_now=0, reason='no blender')
-    cache = Path(cache); started = time.monotonic()
-    with open(cache/'.bake.lock', 'w') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)              # another process may be baking the same house
-        work = Path(tempfile.mkdtemp(prefix='bake_', dir=cache))
-        try:
-            _, missing = write_jobs(scene, model, cache, work, jobs)
-            failed = []
-            if missing:
-                gpus = [None]
-                if (work/'meshes').exists():
-                    failed += run_blender('bake_meshes.py', work/'meshes', cache, gpus, blender, work)
-                if (work/'overlays').exists():
-                    failed += run_blender('bake_overlays.py', work/'overlays', cache, gpus, blender, work)
-            if failed:
-                warnings.warn(f'Baked visuals: {len(failed)} on-demand bakes failed, e.g. {failed[0]}', RuntimeWarning,
-                              stacklevel=3)
-        finally:
-            shutil.rmtree(work, ignore_errors=True)
-    print(f'baked visuals: baked {missing} new parts in {time.monotonic()-started:.0f} s', file=sys.stderr, flush=True)
-    return dict(baked_now=missing, failed=len(failed), seconds=round(time.monotonic()-started, 1))
+    from cross_episode_sim.visuals import baked
+    cache = Path(cache); started = time.monotonic(); total = 0; failed = []
+    parts = [('.bake.lock', [j for j in jobs if not j.get('light')])]
+    if any(j.get('light') for j in jobs):
+        parts.append((f'.light_{scene.light_key}.lock', [j for j in jobs if j.get('light')]))
+    for lock_name, part in parts:
+        if all(baked._has(cache, j['key']) for j in part):
+            continue
+        with open(cache/lock_name, 'w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)              # another process may be baking the same parts
+            work = Path(tempfile.mkdtemp(prefix='bake_', dir=cache))
+            try:
+                _, missing = write_jobs(scene, model, cache, work, part)
+                total += missing
+                if missing:
+                    gpus = [None]
+                    if (work/'meshes').exists():
+                        failed += run_blender('bake_meshes.py', work/'meshes', cache, gpus, blender, work)
+                    if (work/'overlays').exists():
+                        failed += run_blender('bake_overlays.py', work/'overlays', cache, gpus, blender, work)
+            finally:
+                shutil.rmtree(work, ignore_errors=True)
+        if lock_name != '.bake.lock':
+            (cache/lock_name).unlink(missing_ok=True)
+    if failed:
+        warnings.warn(f'Baked visuals: {len(failed)} on-demand bakes failed, e.g. {failed[0]}', RuntimeWarning,
+                      stacklevel=3)
+    print(f'baked visuals: baked {total} new parts in {time.monotonic()-started:.0f} s', file=sys.stderr, flush=True)
+    return dict(baked_now=total, failed=len(failed), seconds=round(time.monotonic()-started, 1))

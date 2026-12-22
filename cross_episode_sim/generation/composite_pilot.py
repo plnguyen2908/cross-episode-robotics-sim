@@ -48,6 +48,13 @@ TASKS = {
         procedures=['start_first_before_placing_second', 'place_both_then_start'],
         goal_keys=['both_pots_heated_long_enough', 'both_burners_off', 'pots_on_separate_burners', 'empty_hand'],
         requirements=['multi_object_transfer', 'pot_grasps', 'independent_burner_controls', 'private_duration_tracking']),
+    # demo100 (2026-12-12): one generic task; config['scene']['demo100'] holds the spec (generation/demo100_tasks.py).
+    'demo100': dict(
+        instruction='See config scene.demo100.',
+        objects={},
+        procedures=['as_listed'],
+        goal_keys=['objects_at_goals', 'others_unmoved', 'heated_long_enough', 'burners_off', 'storage_closed', 'empty_hand'],
+        requirements=['multi_object_transfer']),
 }
 VARIANTS = ('original', 'alternative_procedure', 'kitchen_layout',
             'furniture_translation', 'furniture_rotation', 'object_instances', 'combined')
@@ -210,6 +217,12 @@ def execute(c, output):
         steps=len(plan)
         print(f"{c['task']}: [0/{steps}] scene ready; resolved atomic plan",flush=True)
         (output / 'oracle_plan.json').write_text(json.dumps(plan, indent=2))
+        if c.get('setup_only'):
+            # demo100 LinearBot episodes: the scene, initial state and plan only; LinearBot executes it.
+            (output / 'report.json').write_text(json.dumps(dict(setup_only=True, success=None, steps=steps,
+                setup_evidence=evidence, scene_spec_sha256=c['scene_spec_sha256']), indent=2, default=str))
+            success = True
+            return
         result = task.execute()
         final_snapshot=env.evaluation_snapshot()
         (output/'final_snapshot.json').write_text(json.dumps(final_snapshot,indent=2))

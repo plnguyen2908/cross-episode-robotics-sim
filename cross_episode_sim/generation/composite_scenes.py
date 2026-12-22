@@ -135,7 +135,13 @@ def apply_start_locations(task, params, spec):
     return spec
 
 
+def demo100(params):
+    from .demo100_tasks import scene_specification as spec
+    return spec(params)
+
+
 SPECIFICATIONS = {
+    'demo100': demo100,
     'set_table': set_table, 'clear_and_store': clear_and_store,
     'prepare_and_serve_meal': prepare_meal,
     'unpack_and_sort_groceries': sort_groceries, 'warm_two_pots': warm_pots,

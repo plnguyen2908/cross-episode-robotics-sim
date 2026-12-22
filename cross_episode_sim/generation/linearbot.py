@@ -70,8 +70,12 @@ def main(argv=None):
     parser.add_argument("--video", action="store_true")
     parser.add_argument("--quantity", type=int, choices=(1, 2), help="Per-desk delivery or stock target")
     args = parser.parse_args(argv)
-    if not args.robot_dir or args.episodes < 1:
-        parser.error("Supply --robot-dir or CES_LINEARBOT_DIR, and at least one episode")
+    if args.episodes < 1:
+        parser.error("Supply at least one episode")
+    if not args.robot_dir:
+        # CES_LINEARBOT_DIR, else the pinned v8 model from Hugging Face (robot/linearbot_assets.py)
+        from cross_episode_sim.robot.linearbot_assets import linearbot_asset_dir
+        args.robot_dir = linearbot_asset_dir()
     if args.quantity and args.family not in ("restocking", "distribution"):
         parser.error("--quantity applies to distribution and restocking")
     failures = 0

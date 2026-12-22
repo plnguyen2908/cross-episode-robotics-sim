@@ -17,7 +17,9 @@ def plan_same_room_route(start, final, on_floor, pose_clear, reverse=0.0):
         return (np.linalg.norm(xy-start[:2]) <= .30 or
                 np.linalg.norm(xy-final[:2]) <= .30 or on_floor(pose))
 
-    departures=(reverse,) if reverse else (0.,.15,.25,.35)
+    # demo100 2026-12-13: a fixed short reverse left no room to turn a held bowl/meal box between two sites on one
+    # counter (Franka Office Storage 0/2, Cold Storage 1/2). Longer reverses are tried only after the default fails.
+    departures=((reverse,)+tuple(d for d in (.35,.50,.70) if d>reverse)) if reverse else (0.,.15,.25,.35,.50,.70)
     original=None
     for distance in departures:
         try:

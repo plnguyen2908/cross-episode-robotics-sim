@@ -29,6 +29,14 @@ unpacked into <root>/baked_visuals, and <repo>/data/baked_visuals is linked to i
 scene loader finds it by default (cross_episode_sim/visuals/baked.py; CES_BAKED_DIR overrides, CES_VISUALS=plain
 turns the look off). --no-baked-visuals skips it.
 
+Datagen (2026-12-21): --datagen installs what the realistic-look data generation reads by default:
+datagen/datagen.tar.zst (~110 MB: approved task-object looks, office/classroom layouts, furniture prefab index,
+the four v4 fine-tuning houses and config templates) into <root>/datagen, linked from <repo>/data/datagen
+(CES_DATAGEN_DIR overrides), with ${TOKEN} paths localized for this machine; and datagen/baked_visuals_datagen.tar.zst
+(the Blender light/AO bakes of those scenes) merged into <root>/baked_visuals. --datagen-only skips the test
+episodes. Needs the robocasa, robosuite and MolmoSpaces installs of scripts/setup_eval_env.sh. The v8 LinearBot
+model is fetched separately on first use (cross_episode_sim/robot/linearbot_assets.py).
+
 Disk: ~110 GB of downloads (deleted after unpacking with --delete-shards) plus
 ~120-150 GB unpacked. Needs `zstd` and `tar` on PATH.
 """
@@ -177,6 +185,10 @@ def unpack_baked_visuals(root):
         target.mkdir(exist_ok=True)
         run(['bash', '-c', f"zstd -dcf '{archive}' | tar -xf - -C '{target}'"])
         done.write_text(f'{archive.stat().st_size}\n')
+    link_baked_visuals(target)
+
+
+def link_baked_visuals(target):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from cross_episode_sim.visuals.baked import cache_dir
     default = cache_dir()
@@ -187,6 +199,73 @@ def unpack_baked_visuals(root):
         print(f'baked visuals: {default} -> {target}', flush=True)
     elif default.resolve() != target.resolve():
         print(f'baked visuals in {target}; {default} already exists and is used (set CES_BAKED_DIR to choose)', flush=True)
+
+
+def download_datagen(root, revision='main'):
+    from huggingface_hub import snapshot_download
+    snapshot_download(REPO, repo_type='dataset', revision=revision, local_dir=str(root), max_workers=8,
+                      allow_patterns=['datagen/datagen.tar.zst', 'datagen/baked_visuals_datagen.tar.zst'])
+
+
+def install_datagen(root):
+    """<root>/datagen from datagen/datagen.tar.zst, paths localized; its bakes merged into <root>/baked_visuals."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    archive = root / 'datagen' / 'datagen.tar.zst'; target = root / 'datagen' / 'datagen'
+    done = archive.with_suffix('.unpacked')
+    if not done.exists() or done.read_text().strip() != str(archive.stat().st_size):
+        run(['bash', '-c', f"zstd -dcf '{archive}' | tar -xf - -C '{archive.parent}'"])
+        done.write_text(f'{archive.stat().st_size}\n')
+    from cross_episode_sim import paths
+    default = paths.DATAGEN_DIR
+    if os.environ.get('CES_DATAGEN_DIR'):
+        print(f'datagen bundle in {target}; CES_DATAGEN_DIR={default} is set, so that one is used', flush=True)
+    elif not default.exists() and not default.is_symlink():
+        default.parent.mkdir(parents=True, exist_ok=True); default.symlink_to(target.resolve())
+        print(f'datagen bundle: {default} -> {target}', flush=True)
+    elif default.resolve() != target.resolve():
+        print(f'datagen bundle in {target}; {default} already exists and is used (set CES_DATAGEN_DIR to choose)', flush=True)
+    # ${TOKEN} -> this machine's roots (paths.token_roots). Idempotent: localized files have no tokens left.
+    roots = {token: str(path) for token, path in paths.token_roots().items()}
+    roots['${CES_DATAGEN}'] = str(target.resolve())
+    localized = 0
+    for f in target.rglob('*'):
+        if f.suffix in ('.xml', '.json', '.mtl', '.txt') and f.is_file():
+            text = f.read_text()
+            if '${' not in text:continue
+            new = text
+            for token, path in sorted(roots.items(), key=lambda item: -len(item[0])):new = new.replace(token, path)
+            if new != text:
+                f.write_text(new);localized += 1
+    print(f'datagen bundle: localized {localized} files', flush=True)
+    bakes = root / 'datagen' / 'baked_visuals_datagen.tar.zst'
+    if bakes.exists():
+        mark = bakes.with_suffix('.unpacked')
+        if not mark.exists() or mark.read_text().strip() != str(bakes.stat().st_size):
+            (root / 'baked_visuals').mkdir(exist_ok=True)
+            run(['bash', '-c', f"zstd -dcf '{bakes}' | tar -xf - -C '{root / 'baked_visuals'}'"])
+            mark.write_text(f'{bakes.stat().st_size}\n')
+        link_baked_visuals(root / 'baked_visuals')
+
+
+def check_datagen():
+    """Every bundled fixed house passes ensure_house's check; one layout and one house scene compile."""
+    import mujoco
+    from cross_episode_sim import paths
+    from cross_episode_sim.generation.fixed_houses import digest, portable_digest
+    bad, scenes = [], []
+    for acc in sorted(paths.DATAGEN_DIR.rglob('accepted.json')):
+        ready = json.loads(acc.read_text())
+        if 'file_sha256' not in ready:continue
+        raw = all(digest(acc.parent / n) == h for n, h in ready['file_sha256'].items())
+        moved = all(portable_digest(acc.parent / n) == h for n, h in ready.get('portable_sha256', {}).items())
+        if not (raw or moved and 'portable_sha256' in ready):bad.append(str(acc.parent))
+        if (acc.parent / 'static_native_scene.xml').exists():scenes.append(acc.parent / 'static_native_scene.xml')
+    for scene in (scenes[0], scenes[-1]) if scenes else ():
+        try:mujoco.MjModel.from_xml_path(str(scene))
+        except Exception as exc:bad.append(f'{scene}: {str(exc)[:160]}')
+    print(f'datagen check: {len(scenes)} fixed houses/layouts, {len(bad)} problems', flush=True)
+    for row in bad[:10]:print('  ', row)
+    if bad:raise SystemExit('datagen check failed')
 
 
 def episodes(root, splits):
@@ -241,11 +320,13 @@ def main():
     p.add_argument('--memory-only', action='store_true', help='only the memory steps (the test splits are already prepared)')
     p.add_argument('--revision', default='main', help='Hugging Face dataset revision (branch, tag or commit; default main)')
     p.add_argument('--no-baked-visuals', action='store_true', help='do not install the Blender-bake cache')
+    p.add_argument('--datagen', action='store_true', help='also install the realistic-look datagen bundle')
+    p.add_argument('--datagen-only', action='store_true', help='only the datagen bundle (no test episodes)')
     a = p.parse_args()
     if not shutil.which('zstd'):sys.exit('zstd is required (e.g. conda install zstd, or apt install zstd)')
     root = a.root.resolve();root.mkdir(parents=True, exist_ok=True)
     splits = [s.strip() for s in a.splits.split(',') if s.strip()]
-    if not a.memory_only:
+    if not a.memory_only and not a.datagen_only:
         if not a.skip_download:download(root, splits, a.revision)
         unpack(root, splits, a.delete_shards)
         relocate(root, splits)
@@ -255,7 +336,12 @@ def main():
         if not a.skip_download:download_memory(root, a.revision)
         unpack_memory(root, a.delete_shards)
         check_memory(root)
-    print(f'ready: --dataset {root}' + (' (with memory)' if a.memory or a.memory_only else ''))
+    if a.datagen or a.datagen_only:
+        if not a.skip_download:download_datagen(root, a.revision)
+        install_datagen(root)
+        check_datagen()
+    print(f'ready: --dataset {root}' + (' (with memory)' if a.memory or a.memory_only else '')
+          + (' (with datagen bundle)' if a.datagen or a.datagen_only else ''))
 
 
 if __name__ == '__main__':

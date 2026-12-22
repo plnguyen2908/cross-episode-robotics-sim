@@ -15,6 +15,12 @@ def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def portable_digest(path):
+    """SHA-256 with this machine's roots written as ${TOKEN}s: equal for a house installed on any machine."""
+    from cross_episode_sim.paths import local_roots, portable
+    return hashlib.sha256(portable(Path(path).read_text(), local_roots()).encode()).hexdigest()
+
+
 def house_path(root, split, rooms):
     group = 'test_new_map' if split == 'test_new_map' else 'fine_tuning'
     return Path(root).resolve()/'houses'/group/f'rooms_{rooms}'
@@ -57,7 +63,12 @@ def ensure_house(path):
         fcntl.flock(lock, fcntl.LOCK_EX)
         ready = read(path/'accepted.json')
         if ready:
-            if any(digest(path/name) != sha for name, sha in ready['file_sha256'].items()):
+            # Raw bytes on the machine that built the house; installed copies (scripts/prepare_eval_data.py
+            # --datagen) have their paths localized, so they match the portable digests saved with them.
+            raw = all(digest(path/name) == sha for name, sha in ready['file_sha256'].items())
+            moved = 'portable_sha256' in ready and all(portable_digest(path/name) == sha
+                                                       for name, sha in ready['portable_sha256'].items())
+            if not raw and not moved:
                 raise RuntimeError('An accepted fixed house was modified: '+str(path))
             return ready
         original = read(path/'house_config.json')

@@ -141,14 +141,20 @@ def make_config(root, split, task, index, seed, rooms, start_room, parent=None, 
     # Salted so v4 scenes never repeat a v3 scene seed.
     episode_seed = seed_for(seed, list(ROOMS).index(split), list(TASKS).index(task), rooms, index, 53, 404)
     rng = np.random.default_rng(episode_seed)
-    # Scene changes are mixed. No independent quota for each color/theme/asset axis.
-    theme = ('warm_home', 'cool_daylight')[index % 2] if split == 'fine_tuning' else 'sage_neutral'
     scene.update(seed=episode_seed, fixed_house=str(house_path(root, split, rooms)),
                  start_room_index=start_room, start_pose_seed=seed_for(episode_seed, 7),
                  allow_start_variation=True, task_revision=DINING_TRANSFERS,
                  asset_instance_set='same_category_alternatives' if index % 2 or split != 'fine_tuning' else 'baseline',
-                 appearance=dict(preset=theme, object_rgb=rng.uniform(.2, .85, 3).tolist(),
-                                 surface_finish=('matte', 'satin', 'gloss')[index % 3]))
+                 appearance=dict(surface_finish=('matte', 'satin', 'gloss')[index % 3]))
+    rng.uniform(.2, .85, 3)   # the old object_rgb draw, kept so the later draws stay where they were
+    # Realistic Blender looks by default (user, 2026-12-21): one sampled look seed drives the real floor/wall/
+    # cabinet finishes, light bake, room dressing, real furniture models, added furniture for every room and the
+    # approved textured task objects (generation/appearance.py). Replaces the old flat colour themes; a new look
+    # is a new distribution, so write new batches to a fresh folder.
+    look = seed_for(episode_seed, 17) % 2**31
+    scene['appearance']['realistic'] = look
+    scene['ground_furniture'] = True
+    scene['furnish'] = look
     if parent is not None:
         scene['geometry_reference'] = str(Path(parent).resolve())
         c['parent_episode_id'] = str(Path(parent).resolve())
@@ -172,7 +178,7 @@ def make_config(root, split, task, index, seed, rooms, start_room, parent=None, 
     c['goal_keys'] = goal_keys(c, TASKS[task]['goal_keys'])
     c['dataset_sampling'].update(start_room_index=start_room, requested_room_count=rooms)
     c['sampling'] = dict(protocol=PROTOCOL, scene_seed=episode_seed, fixed_house=scene['fixed_house'],
-                        controls=['object_instances', 'object_colors', 'theme', 'surface_finish', 'robot_start_pose',
+                        controls=['object_instances', 'realistic_look', 'surface_finish', 'robot_start_pose',
                                   'start_locations'])
     c['scene_spec_sha256'] = scene_hash(c)
     from cross_episode_sim.tasks.composites import create_task

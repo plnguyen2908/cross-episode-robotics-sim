@@ -152,7 +152,7 @@ class HouseholdTransferSkills:
                     c._surface_specs[destination]['parent_room']=self.env.supports[support]
                 info['destination_position'] = candidates(c,destination,info['body'])[0].tolist()
             elif destination == 'kitchen_counter':
-                info['destination_position'] = list(info['position'])
+                info['destination_position'] = list(info.get('counter_position', info['position']))
             elif destination == 'dining_table':
                 info['destination_position'] = list(self.env.dining_positions[target])
             c.transport_payload()

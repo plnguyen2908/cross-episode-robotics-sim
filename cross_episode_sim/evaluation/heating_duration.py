@@ -4,11 +4,12 @@ import math
 
 def duration_rules(task, snapshot=None):
     if snapshot is not None:
-        category = {"warm_two_pots": "pot", "prepare_and_serve_meal": "food_container"}.get(task)
-        if category:
-            return {name: ({"support_category": "burner"} if category == "pot" else
+        heated = {"warm_two_pots": ("pot",), "prepare_and_serve_meal": ("food_container",),
+                  "demo100": ("pot", "food_container")}.get(task)
+        if heated:
+            return {name: ({"support_category": "burner"} if obj.get("category") == "pot" else
                            {"support_category": "microwave", "require_closed": True, "region": "interior"})
-                    for name, obj in snapshot["objects"].items() if obj.get("category") == category}
+                    for name, obj in snapshot["objects"].items() if obj.get("category") in heated}
     if task == 'warm_two_pots':
         return {f'pot_{i:02d}': {'support_category': 'burner'}
                 for i in (1, 2)}

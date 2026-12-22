@@ -277,7 +277,8 @@ def allocate_sites(model, data, requests, reserved=None):
                 # A rotated tabletop's world AABB edge is not its physical
                 # edge. Search inward too; the same footprint rays still
                 # require the entire object to rest on the real surface.
-                insets=[request['inset']] if 'inset' in request else [.025,.075,.125,.20,.30]
+                insets=(list(request['insets']) if 'insets' in request else
+                        [request['inset']] if 'inset' in request else [.025,.075,.125,.20,.30])
                 candidates=[(f,inset) for inset in insets for f in
                             sorted(np.linspace(.05,.95,61),key=lambda f:abs(f-request['preferred']))]
             for fraction,inset in candidates:
@@ -287,8 +288,11 @@ def allocate_sites(model, data, requests, reserved=None):
                 if np.any(lo[:2]<slo[:2]+.005) or np.any(hi[:2]>shi[:2]-.005):continue
                 clearance_hi = hi.copy()
                 clearance_hi[2] += float(request.get('pickup_clearance', 0.))
-                if any(np.all(lo-.003<ohi) and np.all(clearance_hi+.003>olo) for olo,ohi in static):continue
-                if any(np.all(lo[:2]-.035<ohi[:2]) and np.all(hi[:2]+.035>olo[:2])
+                # Optional horizontal gap to fixed geometry (appliances, walls) so a gripper fits behind the item.
+                side = np.array([request.get('side_clearance', 0.)] * 2 + [0.])
+                if any(np.all(lo-side-.003<ohi) and np.all(clearance_hi+side+.003>olo) for olo,ohi in static):continue
+                gap = float(request.get('item_gap', .035))
+                if any(np.all(lo[:2]-gap<ohi[:2]) and np.all(hi[:2]+gap>olo[:2])
                        for olo,ohi in reserved[room]):continue
                 supported=True
                 for x in np.linspace(lo[0]+.002,hi[0]-.002,3):

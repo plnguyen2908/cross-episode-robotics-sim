@@ -55,6 +55,8 @@ def bake(job_dir):
     bpy.ops.object.mode_set(mode='OBJECT')
     area = sum(p.area for p in me.polygons)
     res = int(min(1024, max(128, 2**round(math.log2(max(math.sqrt(area)*600, 1))))))
+    if job["subdiv"]:   # small loose objects (task objects): keep printed detail
+        res = 1024
     img = bpy.data.images.new(key, res, res); img.colorspace_settings.name = 'Non-Color'
     mat = bpy.data.materials.new('m'); mat.use_nodes = True; N = mat.node_tree.nodes; L = mat.node_tree.links
     for x in list(N):

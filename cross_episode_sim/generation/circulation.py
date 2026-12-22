@@ -35,11 +35,16 @@ def validate_room_circulation(room, edges, obstacles, radius=.5):
 def validate_furnished_model(model,data,layout):
     """Recheck ALL imported room furniture, including existing dining chairs."""
     import numpy as np
+    from cross_episode_sim.visuals.baked import is_copy
     reports=[]
     for room in layout['rooms']:
         if room['name']=='kitchen':continue  # authored fixtures checked by occupancy map
         roots=set(room.get('furniture',[]));bounds={}
         for gid in range(model.ngeom):
+            # Baked-light render copies (visuals.baked '__baked'/overlay) duplicate a geom counted here already, but
+            # their mesh frame can give a looser AABB: a scene passed or failed depending on whether render overlays
+            # were on (franka_art_desk_0, r71, 2026-12-21: only 'v3_decor_259_0_0__baked' crossed the wall).
+            if is_copy(model.geom(gid).name):continue
             bid=int(model.geom_bodyid[gid]);ancestor=bid
             while ancestor and model.body(ancestor).name not in roots:ancestor=int(model.body_parentid[ancestor])
             if not ancestor:continue

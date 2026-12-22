@@ -228,7 +228,20 @@ def goal_progress(task, params, initial_state, state):
             'done': done, 'total': total, 'rate': round(done / total, 4) if total else None}
 
 
-GOALS = {'set_table': set_table, 'clear_and_store': clear_and_store,
+def demo100(params, initial_state, state):
+    from cross_episode_sim.generation.demo100_tasks import goals
+    return goals(params, initial_state, state)
+
+
+def demo100_progress(params, initial_state, state):
+    from cross_episode_sim.generation.demo100_tasks import progress
+    return progress(params, initial_state, state)
+
+
+PROGRESS['demo100'] = demo100_progress
+
+
+GOALS = {'demo100': demo100, 'set_table': set_table, 'clear_and_store': clear_and_store,
          'prepare_and_serve_meal': prepare_meal,
          'unpack_and_sort_groceries': sort_groceries, 'warm_two_pots': warm_pots}
 

@@ -179,6 +179,13 @@ class SharedFixtureSkills:
                 finally:
                     c.requested_hinge_target=previous
                 (c.follow_slide if binding['kind']=='drawer' else c.follow_hinge)(goal)
+                if binding['kind'] == 'drawer' and state == 'open' and abs(c.angle()-goal) > .003:
+                    # demo100 2026-12-13: base tracking left a Franka stroke 4 mm short of -0.597 and release lost
+                    # 6 mm more, so the drawer ended 1.01 cm short of open. One more step toward the joint stop.
+                    j = c.model.joint(binding['joint'])
+                    stop = float(j.range[0] if goal < 0 else j.range[1]) if j.limited else goal
+                    c.record(drawer_open_settle=dict(before_m=c.angle(), goal_m=goal, stop_m=stop))
+                    c.follow_slide(stop)
                 c.release_handle()
 
     def satisfied(self, target, state):

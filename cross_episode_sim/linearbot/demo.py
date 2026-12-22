@@ -117,8 +117,34 @@ class LinearBotSkillInterface:
         for _ in range(max(1, round(seconds * 50))):
             self.step()
 
+    # v3 2026-12-16 (user): LinearBot uses the real-robot teleop settings of 02/07/26 (--max-vel 0.25 0.25 0.78,
+    # --max-accel 0.15 0.15 0.5, --rail-max-vel 0.1); the Flow Base client defaults are 0.5 m/s, pi/2 rad/s,
+    # 0.25 m/s^2, 0.79 rad/s^2, rail 0.5 m/s. Linear limits are applied to the x-y speed norm (conservative).
+    # Smoothstep peaks: speed 1.5 d/T, acceleration 6 d/T^2.
+    BASE_LIMITS = dict(linear_speed=0.25, yaw_speed=0.78, linear_acceleration=0.15, yaw_acceleration=0.5,
+                       rail_speed=0.1)
+
+    def limited_seconds(self, ids, start, end, seconds):
+        L = self.BASE_LIMITS
+        ids = [int(i) for i in np.atleast_1d(ids)]
+        base = [int(i) for i in getattr(self, "base_ids", [])]
+        if base and all(b in ids for b in base):
+            k = [ids.index(b) for b in base]
+            d = float(np.linalg.norm(np.asarray(end)[k[:2]] - start[k[:2]]))
+            r = float(abs(np.asarray(end)[k[2]] - start[k[2]]))
+            seconds = max(seconds, 1.5 * d / L["linear_speed"], 1.5 * r / L["yaw_speed"],
+                          np.sqrt(6 * d / L["linear_acceleration"]), np.sqrt(6 * r / L["yaw_acceleration"]))
+        try:
+            lift = self.m.actuator(NS + "lift_joint_act").id
+        except Exception:
+            lift = None
+        if lift is not None and lift in ids:
+            seconds = max(seconds, 1.5 * float(abs(np.asarray(end)[ids.index(lift)] - start[ids.index(lift)])) / L["rail_speed"])
+        return seconds
+
     def interpolate(self, ids, end, seconds):
         start = self.targets[ids].copy()
+        seconds = self.limited_seconds(ids, start, end, seconds)
         for u in np.linspace(0, 1, max(2, round(seconds * 50)))[1:]:
             self.targets[ids] = start + (end - start) * (u * u * (3 - 2 * u))
             self.step()
@@ -238,7 +264,32 @@ class LinearBotSkillInterface:
     def verify_held(self):
         for side, item in self.held.items():
             if not self.fingers_touch(item, side):
+                if os.environ.get("CES_DEBUG_DIR"):
+                    base = [round(float(self.d.joint(NS + "base_" + k).qpos[0]), 3) for k in ("x", "y", "theta")]
+                    print("lost grip debug", dict(base=base, item=self.xyz(item).round(3).tolist(),
+                          tcp={s: self.tcp(s).round(3).tolist() for s in self.held}, t=round(float(self.d.time), 2)), flush=True)
+                    self.debug_grip(item, side)
+                    root = self.m.body_rootid[self.m.body(item).id]
+                    print("  item touches", sorted({self.m.body(int(self.m.body_rootid[self.m.geom_bodyid[g]])).name + ":" + (self.m.geom(g).name or str(g))
+                          for c in self.d.contact for g in (c.geom1, c.geom2)
+                          if root in self.m.body_rootid[self.m.geom_bodyid[[c.geom1, c.geom2]]]
+                          and self.m.body_rootid[self.m.geom_bodyid[g]] != root}), flush=True)
                 raise RuntimeError(f"{side} lost bilateral contact with {item}")
+
+    def debug_grip(self, item, side):
+        """CES_DEBUG_DIR: what each fingertip of one hand touches, and the finger opening."""
+        root = self.m.body_rootid[self.m.body(item).id]
+        for f in ("left", "right"):
+            tip = self.m.body(NS + f"tip_{f}_{SIDES[side]}").id
+            cs = [c for c in self.d.contact if tip in self.m.geom_bodyid[[c.geom1, c.geom2]]]
+            on_item = [c for c in cs if root in self.m.body_rootid[self.m.geom_bodyid[[c.geom1, c.geom2]]]]
+            other = sorted({self.m.body(int(self.m.body_rootid[self.m.geom_bodyid[g]])).name
+                            for c in cs for g in (c.geom1, c.geom2) if self.m.geom_bodyid[g] != tip})
+            print("  tip", f, side, "item contacts", len(on_item),
+                  "at", [np.round(c.pos, 3).tolist() for c in on_item[:3]],
+                  "normals", [np.round(c.frame[:3], 2).tolist() for c in on_item[:3]], "touches", other, flush=True)
+        q = [round(float(self.d.joint(NS + f"joint{j}_{SIDES[side]}").qpos[0]), 4) for j in (7, 8)]
+        print("  fingers", side, q, "tcp", self.tcp(side).round(3).tolist(), "item", self.xyz(item).round(3).tolist(), flush=True)
 
     def pinch(self, item, sides):
         if not sides:
@@ -498,7 +549,9 @@ def main():
     p.add_argument("--check-hand", choices=["left", "right", "both"], default="both", help="Hand for case_lid_check")
     args = p.parse_args()
     if not args.robot_dir:
-        p.error("Supply --robot-dir or CES_LINEARBOT_DIR")
+        # CES_LINEARBOT_DIR, else the pinned v8 model from Hugging Face (robot/linearbot_assets.py)
+        from cross_episode_sim.robot.linearbot_assets import linearbot_asset_dir
+        args.robot_dir = linearbot_asset_dir()
     demo = LinearBotSkillInterface(args.task, args.robot_dir)
     args.output.mkdir(parents=True, exist_ok=True)
     error = None

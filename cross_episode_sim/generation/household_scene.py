@@ -1,4 +1,5 @@
 """Independent shared-scene construction for physical composite episodes."""
+import copy
 import json
 import random
 import xml.etree.ElementTree as ET
@@ -23,6 +24,7 @@ CATEGORIES = {
     'pot': {'pot'}, 'food_container': {'tupperware'},
     'drink_bottle': {'juice', 'bottle'}, 'snack_box': {'cracker_box', 'cereal'},
     'basket': {'basket'},
+    'mug': {'mug'},   # demo100 (2026-12-12): mugs as their own category; 'cup' keeps its old pool
 }
 
 
@@ -49,6 +51,19 @@ def select_assets(specification, params, rows=None, rejected=None):
             allowed = {requested}
         pool = [r for r in rows if r.get('placement_passes', 0) > 0
                 and category(r) in allowed]
+        # demo100: the cookware that failed loaded transport is excluded for every pot, not only stove tasks
+        # (Pot057 slipped out of LinearBot's two-hand pinch, 2026-12-12).
+        if cat == 'pot' and params.get('demo100') is not None:
+            pool = [r for r in pool if r['asset'].split('/')[-1] not in {'Pot057', 'Pan_8', 'Pan_28'}]
+            if str(params['demo100'].get('task_id', '')).startswith('linearbot_'):
+                # LinearBot's two-hand pinch held the MolmoSpaces pots (user's warm-pots pass, Pot_19) but dropped
+                # RoboCasa Pot057/Pot064 in transit (2026-12-12).
+                pool = [r for r in pool if r['asset'].split('/')[-1] in {'Pot_19', 'Pot_22'}]
+        if (cat == 'cup' and params.get('demo100') is not None
+                and str(params['demo100'].get('task_id', '')).startswith('linearbot_')):
+            # Glass cups slip out of LinearBot's pinch; once the drawer height limit sorted cups by height the
+            # short GlassCup022 was chosen for every drawer task and dropped (2026-12-12).
+            pool = [r for r in pool if category(r) != 'glass_cup']
         if stove_cookware:
             retained = []
             for row in pool:
@@ -101,7 +116,8 @@ def select_assets(specification, params, rows=None, rejected=None):
             pool.sort(key=lambda r: geometry[r['key']][1][2])
         if cat == 'food_container':
             pool.sort(key=lambda r: max(geometry[r['key']][1][:2]))
-        if any(o['category'] == cat and o['support'] == 'cup_drawer' for o in requests.values()):
+        if any(o['category'] == cat and (o['support'] == 'cup_drawer' or r in specification.get('drawer_roles', ()))
+               for r, o in requests.items()):
             # v4 drawer starts: the drawer must slide shut and open again over the
             # object. Clear-and-store closes it over 10.4 cm mugs; an 11.7 cm bowl jammed.
             short = [r for r in pool if geometry[r['key']][1][2] <= DRAWER_START_MAX_HEIGHT]
@@ -111,6 +127,17 @@ def select_assets(specification, params, rows=None, rejected=None):
                                          height_m=float(geometry[r['key']][1][2]),
                                          maximum_m=DRAWER_START_MAX_HEIGHT))
             pool = sorted(short, key=lambda r: geometry[r['key']][1][2])
+        if (cat == 'cup' and params.get('demo100') is not None
+                and str(params['demo100'].get('task_id', '')).startswith('linearbot_')):
+            # demo100, 2026-12-13: LinearBot's rim grasp on a 21 cm cup puts the hand at 1.23 m, under the wall
+            # cabinets at the counter end; the arm had no IK there in five tasks. Keep LinearBot cups <= 15 cm.
+            pool = [r for r in pool if geometry[r['key']][1][2] <= .15] or pool
+        if (cat in ('cup', 'mug') and params.get('demo100') is not None
+                and str(params['demo100'].get('task_id', '')).startswith('linearbot_')):
+            # 2026-12-13: Mug_3 slipped from LinearBot's pinch in 44 failed runs vs 12 passes (cup slips were the
+            # largest LinearBot failure group). Prefer other cups.
+            # Same count over all LinearBot runs (13:25): Mug_2 35 slips/14 passes, Cup_17 10/1, Cup_16 7/0.
+            pool = [r for r in pool if not r['key'].endswith(('Mug_3', 'Mug_2', 'Cup_16', 'Cup_17'))] or pool
         if cat == 'bowl' and 'kitchen_cabinet' in specification.get('fixtures', []):
             pool.sort(key=lambda r: max(geometry[r['key']][1][:2]))
         if stove_cookware:
@@ -124,8 +151,9 @@ def select_assets(specification, params, rows=None, rejected=None):
         if not pool:
             raise ValueError(f'No grasp-qualified {cat} asset in {GRASP_SWEEP_DIR}')
         if params['asset_instance_set'] == 'same_category_alternatives':
-            if len(pool) < 2:
+            if len(pool) < 2 and params.get('demo100') is None:
                 raise ValueError(f'No alternative qualified instance for {cat}')
+            # demo100 2026-12-13: only one cup fits a drawer start (Desk Reset 0); keep it rather than fail setup.
             pool = pool[1:] + pool[:1]
         pools[cat] = pool
     overrides = params.get('asset_keys', {})
@@ -143,12 +171,75 @@ def select_assets(specification, params, rows=None, rejected=None):
     return selected
 
 
+def ground_furniture(scene, prefixes=('furn_', 'sofa_', 'armchair_')):
+    """Move every top-level furniture body down (never up) so its lowest collision point rests on the floor top."""
+    import os
+    import re
+    import mujoco
+    import xml.etree.ElementTree as ET
+    scene = Path(scene); cwd = os.getcwd(); os.chdir(scene.parent)
+    try:
+        m = mujoco.MjModel.from_xml_path(scene.name); d = mujoco.MjData(m); mujoco.mj_forward(m, d)
+    finally:
+        os.chdir(cwd)
+
+    def low(g):
+        r = d.geom_xmat[g].reshape(3, 3)
+        if m.geom_type[g] == mujoco.mjtGeom.mjGEOM_MESH:
+            k = m.geom_dataid[g]; v = m.mesh_vert[m.mesh_vertadr[k]:m.mesh_vertadr[k] + m.mesh_vertnum[k]]
+            return float((v @ r.T + d.geom_xpos[g])[:, 2].min())
+        a = m.geom_aabb[g]
+        return float(d.geom_xpos[g][2] + (r @ a[:3])[2] - (np.abs(r) @ a[3:])[2])
+
+    floor = max(d.geom_xpos[g][2] + m.geom_size[g][2] for g in range(m.ngeom)
+                if re.match(r'floor_.*room', m.geom(g).name or '') and m.geom_type[g] == mujoco.mjtGeom.mjGEOM_BOX
+                and (m.geom_contype[g] or m.geom_conaffinity[g]))
+    drops = {}
+    for b in range(1, m.nbody):
+        name = m.body(b).name
+        if m.body_parentid[b] != 0 or not name.startswith(prefixes):
+            continue
+        col = [low(g) for g in range(m.ngeom) if m.body_rootid[m.geom_bodyid[g]] == b and (m.geom_contype[g] or m.geom_conaffinity[g])]
+        if col and min(col) - floor > .005:
+            drops[name] = min(col) - floor - .001
+    if drops:
+        tree = ET.parse(scene)
+        for body in tree.getroot().find('worldbody').findall('body'):
+            if body.get('name') in drops:
+                p = np.array([float(v) for v in body.get('pos', '0 0 0').split()]); p[2] -= drops[body.get('name')]
+                body.set('pos', ' '.join(map(str, p)))
+        tree.write(scene)
+    return drops
+
+
 def native_house(output, params):
     import os
     import subprocess
     if params.get('fixed_house'):
         from .fixed_houses import copy_house
-        return copy_house(Path(params['fixed_house']), output)
+        result = copy_house(Path(params['fixed_house']), output)
+        if params.get('ground_furniture'):
+            # demo100 v3 (user 2026-12-16): house sofas/armchairs/beds stood 18-35 cm above the floor (collision
+            # and visual alike). Lower each furniture body onto the floor before objects and routes are planned.
+            for name in ('static_native_scene.xml', 'scene.xml'):
+                ground_furniture(output/name)
+        furnish_seed = params.get('furnish', params.get('house_furnish'))
+        if furnish_seed is not None:
+            # demo100 v3 (user 2026-12-16): real furniture (TV stand, shelves, plants, nightstands, dresser, sideboard)
+            # that the robot must avoid, placed before objects, start poses and routes; doorways stay reachable.
+            from cross_episode_sim.generation.appearance import furnish_rooms
+            for name in ('static_native_scene.xml', 'scene.xml'):
+                if (output/name).exists():
+                    result_furnish = furnish_rooms(output/name, int(furnish_seed))
+            (output/'furnish.json').write_text(json.dumps(result_furnish, indent=1))
+        if params.get('ground_furniture') or furnish_seed is not None:
+            # the house as deliberately modified here; the setup check compares against this (still catches any
+            # other change to the static scene)
+            from .fixed_houses import digest
+            record = json.loads((output/'fixed_house.json').read_text())
+            record['modified_house_id'] = digest(output/'static_native_scene.xml')
+            (output/'fixed_house.json').write_text(json.dumps(record, indent=1))
+        return result
     if params.get('matched_scene'):
         # Copy the accepted physical scene; a repeated RNG seed is insufficient.
         import shutil
@@ -319,12 +410,44 @@ def _build_scene_once(output, params, specification):
     # Allocate source/destination footprints once, independently of execution order.
     requests = []
     basket_task=any(i['category']=='basket' for i in infos)
+    # demo100 names the roles that go to the dining table (baskets or not); other tasks keep the old rule.
+    reserve_roles = specification.get('reserve_roles')
     targets = [i for i in infos if i['task_object'] and
                (i['source']=='dining' or
-                (not basket_task and specification.get('reserve_dining_destinations', True)))]
+                (i['role'] in reserve_roles if reserve_roles is not None else
+                 (not basket_task and specification.get('reserve_dining_destinations', True))))]
+    linearbot = params.get('demo100') is not None and str(params['demo100'].get('task_id', '')).startswith('linearbot_')
     for index, info in enumerate(targets):
         requests.append(dict(body=info['body'], room='dining', field='position' if info['source']=='dining' else 'destination_position',
             info=info, preferred=(index+.5)/len(targets)))
+        if linearbot and info['source'] != 'dining':
+            # demo100 2026-12-13: a meal box released 8 cm from the table edge slid off it (LinearBot Batch Cooking 1).
+            # LinearBot table destinations prefer deeper sites; shallow ones remain the fallback.
+            # 14:05: cups/bowls at 14-19 cm in missed IK by ~1 cm (Dinner Service 2, 3x): only long items go deep.
+            requests[-1]['insets'] = ([.10, .15, .20, .30, .075, .025] if info['category'] in ('food_container', 'pot', 'snack_box')
+                                      else [.075, .10, .125, .025, .20, .30])
+    # demo100: counter release spots for objects that end on the counter but did not start there.
+    counter = [i for i in infos if i['role'] in specification.get('counter_roles', ())]
+    for index, info in enumerate(counter):
+        requests.append(dict(body=info['body'], room='kitchen', field='counter_position', info=info,
+                             preferred=(index+.5)/len(counter)))
+    if linearbot and specification.get('turn_table_baskets', True):
+        # v2 2026-12-14: a table basket whose handles point into the table put its centre ~25 cm deep on the
+        # open-office desk; neither arm reached it from 70+ clear base poses (Office Deliveries 0/1/2, 4x each).
+        # Turn such a basket 90 deg so its long side runs along the accessible edge. Placement reads the basket's
+        # own rotation, so slots follow it.
+        from cross_episode_sim.tasks.breakfast.scene import bounds as _bounds
+        normal = int(np.argmax(np.abs(OUTWARD['dining'])))
+        for info in targets:
+            if info['category'] != 'basket' or info['source'] != 'dining':
+                continue
+            low, high = _bounds(m, d, info['body'])
+            if high[normal]-low[normal] <= high[1-normal]-low[1-normal] + 1e-3:
+                continue
+            adr = m.jnt_qposadr[m.body(info['body']).jntadr[0]]
+            q = d.qpos[adr+3:adr+7].copy(); turn = np.array([np.sqrt(.5), 0., 0., np.sqrt(.5)]); out = np.zeros(4)
+            mujoco.mju_mulQuat(out, turn, q); d.qpos[adr+3:adr+7] = out; mujoco.mj_forward(m, d)
+            info['quat'] = out.tolist()
     reserved = allocate_sites(m, d, requests)
     if 'microwave' in bindings:
         from cross_episode_sim.generation.fixture_sweep import door_sweep_boxes
@@ -403,12 +526,83 @@ def _build_scene_once(output, params, specification):
                 lo,hi=support_bounds(m,d,SUPPORTS['kitchen'])
                 cart_x=appliance_placement['position'][0]
                 fractions=[f for f in fractions if abs(lo[0]+f*(hi[0]-lo[0])-cart_x)>.9]
-            allocate_sites(m, d, [dict(body=info['body'], room=info['source'], field='position',
-            info=info, preferred=(index+.5)/len(infos), check_static=True,
-            pickup_clearance=.12 if info['task_object'] else 0.,
-            candidates=[(f, inset) for inset in ((.025,) if info['task_object'] else (.25, .35, .45))
-                        for f in fractions])], reserved)
+            margin = specification.get('counter_end_margin', 0.) if info['task_object'] else 0.
+            inner = fractions
+            if info['source'] == 'kitchen' and margin:
+                # demo100 LinearBot: an item 18 cm from the counter's end wall left no floor for either hand's dock
+                # (Art Supplies 1, 2026-12-13). Prefer task items clear of both counter ends.
+                lo, hi = support_bounds(m, d, SUPPORTS['kitchen'])
+                inner = [f for f in fractions if lo[0]+margin <= lo[0]+f*(hi[0]-lo[0]) <= hi[0]-margin] or fractions
+            if (info['source'] == 'kitchen' and info['task_object'] and margin
+                    and 'sink_main_group_main' in [m.body(i).name for i in range(m.nbody)]):
+                # demo100 LinearBot 2026-12-13: a meal box touching the sink (faucet to 1.26 m) had clear floor but no
+                # arm IK from 125 base poses (Batch Cooking 1, 5/5 seeds; its site does not depend on the seed).
+                from cross_episode_sim.tasks.breakfast.scene import bounds as body_bounds
+                sl, sh = body_bounds(m, d, 'sink_main_group_main')
+                lo, hi = support_bounds(m, d, SUPPORTS['kitchen'])
+                # 12-14 v2: cups, bowls and bottles keep 10 cm from the sink (the 20 cm rule was for the meal box
+                # under the faucet). In office/classroom kitchens the 20 cm cut left 3-4 items only the corner end
+                # (Game Night 2, Meeting Room 0, Painting Station 1).
+                sink_pad = .20 if info['category'] in ('food_container', 'pot', 'snack_box') else .10
+                inner = [f for f in inner if not sl[0]-sink_pad <= lo[0]+f*(hi[0]-lo[0]) <= sh[0]+sink_pad] or inner
+                # 13:30: a cup in front of the toaster oven, under the wall cabinet, had the gripper stop 25 cm above
+                # it (Classroom Reset 1, Dinner Service 2, Dish Refill 2). Also keep 10 cm clear of countertop appliances.
+                import re as _re
+                spans = []
+                for i in range(m.nbody):
+                    n = m.body(i).name
+                    if m.body_parentid[i] == 0 and _re.match(r'(coffee_machine|toaster|knife_block|paper_towel|blender|kettle|stand_mixer|microwave)', n):
+                        al, ah = body_bounds(m, d, n)
+                        if al[2] <= hi[2] + .05 and ah[2] > hi[2] and al[0] < hi[0] and ah[0] > lo[0] and al[1] < hi[1] and ah[1] > lo[1]:
+                            spans.append((al[0], ah[0]))
+                inner = [f for f in inner if not any(a0-.10 <= lo[0]+f*(hi[0]-lo[0]) <= a1+.10 for a0, a1 in spans)] or inner
+            fronts = [(key, pad) for key, pad in (('cup_drawer', .15),) if key in bindings]
+            if info['source'] == 'kitchen' and info['task_object'] and params.get('demo100') is not None and fronts:
+                # demo100 2026-12-13: a cup above the open cup drawer had no dock (Franka Office Storage 0/2, 6/6).
+                # Prefer counter sites clear of the drawer front.
+                lo, hi = support_bounds(m, d, SUPPORTS['kitchen'])
+                from cross_episode_sim.tasks.breakfast.scene import bounds as body_bounds
+                spans = [(body_bounds(m, d, bindings[key]['body']), pad) for key, pad in fronts]
+                clear = [f for f in inner if not any(dl[0]-pad <= lo[0]+f*(hi[0]-lo[0]) <= dh[0]+pad
+                                                     for (dl, dh), pad in spans)]
+                inner = clear or inner
+            gap0 = specification.get('task_item_gap', .035) if info['task_object'] else .035
+            # demo100: the wide gap and the end margin are preferences; a crowded counter falls back to the
+            # standard 3.5 cm gap, then to the full counter (LinearBot Event Cleanup 2, Art Supplies 1).
+            if info['source'] == 'kitchen' and info['task_object'] and margin:
+                # 12-14 v2 (user: fix the 4 failed LinearBot demos): where the counter meets an L-corner counter,
+                # no task item starts in its last 30 cm, not even in the crowded-counter fallback. Items at x 4.31-4.40
+                # by the office/classroom corner had no dock (Game Night 2, Meeting Room 0).
+                lo, hi = support_bounds(m, d, SUPPORTS['kitchen'])
+                from cross_episode_sim.tasks.breakfast.scene import bounds as body_bounds
+                ends = []
+                for i in range(m.nbody):
+                    if m.body_parentid[i] == 0 and m.body(i).name.startswith('counter_corner'):
+                        cl, ch = body_bounds(m, d, m.body(i).name)
+                        ends += [e for e in (lo[0], hi[0]) if cl[0]-.05 <= e <= ch[0]+.05 and cl[1] < hi[1] and ch[1] > lo[1]-.1]
+                if ends:
+                    keep = lambda fs: [f for f in fs if all(abs(lo[0]+f*(hi[0]-lo[0])-e) >= .30 for e in ends)]
+                    inner, fractions = keep(inner) or inner, keep(fractions) or fractions
+            options = list(dict.fromkeys([(gap0, tuple(inner)), (.035, tuple(inner)), (.035, tuple(fractions))]))
+            for gap, fractions in options:
+                kept = copy.deepcopy(reserved)
+                try:
+                    allocate_sites(m, d, [dict(body=info['body'], room=info['source'], field='position',
+                    info=info, preferred=(index+.5)/len(infos), check_static=True,
+                    pickup_clearance=.12 if info['task_object'] else 0.,
+                    # Baskets are never lifted: no hand room needed beside them (two counter baskets stopped fitting).
+                    side_clearance=specification.get('task_side_clearance', 0.) if info['task_object'] and 'basket' not in info['role'] and 'tray' not in info['role'] else 0.,
+                    item_gap=gap,
+                    candidates=[(f, inset) for inset in ((.025,) if info['task_object'] else (.25, .35, .45))
+                                for f in fractions])], reserved)
+                    break
+                except ValueError:
+                    if (gap, fractions) == options[-1]:
+                        raise
+                    reserved.clear(); reserved.update(kept)
         root.find(f".//body[@name='{info['body']}']").set('pos', ' '.join(map(str, info['position'])))
+        if 'quat' in info:
+            root.find(f".//body[@name='{info['body']}']").set('quat', ' '.join(map(str, info['quat'])))
         info.setdefault('destination_position', info['position'])
     tree.write(scene)
     from cross_episode_sim.generation.appearance import apply_appearance

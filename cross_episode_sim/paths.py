@@ -7,6 +7,8 @@ variables:
 
 - ``CES_DATA_DIR``: installed data bundle (default: ``<repo>/data``)
 - ``CES_RUNS_DIR``: episode outputs (default: ``<repo>/runs``)
+- ``CES_DATAGEN_DIR``: realistic-look datagen bundle (default: ``<data>/datagen``), installed by
+  ``scripts/prepare_eval_data.py --datagen``
 """
 
 import hashlib
@@ -32,6 +34,15 @@ SKILL_SCENES_DIR = DATA_DIR / "skill_scenes"
 COFFEE_DIR = DATA_DIR / "coffee"
 # Robot model files generated for RoboSuite at runtime.
 GENERATED_DIR = DATA_DIR / "generated"
+# Realistic-look datagen bundle (2026-12-21): approved task-object looks, office/classroom layouts,
+# furniture prefab index, the v4 fine-tuning houses and config templates. (The v8 LinearBot model comes from
+# robot/linearbot_assets.py.)
+DATAGEN_DIR = Path(os.environ.get("CES_DATAGEN_DIR", DATA_DIR / "datagen")).resolve()
+OBJECT_LOOKS_DIR = Path(os.environ.get("CES_OBJECT_LOOKS", DATAGEN_DIR / "object_looks"))
+WORKPLACE_LAYOUTS_DIR = DATAGEN_DIR / "layouts"
+V4_HOUSES_DIR = DATAGEN_DIR / "v4" / "houses"
+V4_TEMPLATES_DIR = DATAGEN_DIR / "v4" / "templates"
+PREFAB_INDEX = DATAGEN_DIR / "prefab_index.json"
 
 
 def source_digests(*modules):
@@ -57,6 +68,26 @@ def robocasa_dir():
     return Path(spec.origin).parent
 
 
+def robocasa_dir_or_default():
+    """robocasa_dir(), or the repo's external/robocasa checkout when robocasa is not importable (import-time use)."""
+    try:
+        return robocasa_dir()
+    except (ImportError, RuntimeError):
+        return REPO_DIR / "external/robocasa/robocasa"
+
+
+def robosuite_dir():
+    configured = os.environ.get("ROBOSUITE_DIR", "").strip()
+    if configured:
+        return Path(configured)
+    from importlib.util import find_spec
+
+    spec = find_spec("robosuite")
+    if spec is None or spec.origin is None:
+        return REPO_DIR / "external/robosuite/robosuite"
+    return Path(spec.origin).parent
+
+
 def mlspaces_assets_dir():
     configured = os.environ.get("MLSPACES_ASSETS_DIR")
     if configured:
@@ -66,7 +97,7 @@ def mlspaces_assets_dir():
     return Path(MLSPACES_ASSETS)
 
 
-def _mlspaces_cache_dir():
+def mlspaces_cache_dir():
     return Path(os.environ.get("MLSPACES_CACHE_DIR", Path.home() / ".cache/molmo-spaces-resources"))
 
 
@@ -74,16 +105,19 @@ def token_roots():
     return {
         "${CES_ASSETS}": ASSETS_DIR,
         "${CES_DATA}": DATA_DIR,
+        "${CES_DATAGEN}": DATAGEN_DIR,
         # Development evidence cited by path in registries and reports; not shipped.
         "${CES_EVIDENCE}": DATA_DIR / "evidence",
-        "${MLSPACES_CACHE_DIR}": _mlspaces_cache_dir(),
+        "${MLSPACES_CACHE_DIR}": mlspaces_cache_dir(),
         "${MLSPACES_ASSETS_DIR}": mlspaces_assets_dir(),
         "${ROBOCASA_DIR}": robocasa_dir(),
+        "${ROBOSUITE_DIR}": robosuite_dir(),
     }
 
 
 def localize(text):
-    for token, root in token_roots().items():
+    # Longest token first: ${CES_DATA} is a prefix of ${CES_DATAGEN}.
+    for token, root in sorted(token_roots().items(), key=lambda item: -len(item[0])):
         if token in text:
             text = text.replace(token, str(root))
     return text

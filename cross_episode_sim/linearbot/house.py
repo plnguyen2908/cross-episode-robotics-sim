@@ -29,15 +29,25 @@ def read(path):
     return json.loads(path.read_text())
 
 
+def local_bounds(model, body):
+    """Collision-geometry bounds in the object's body frame, for assets without metadata."""
+    from .navigation import _corners
+
+    data = mj.MjData(model)
+    mj.mj_forward(model, data)
+    root = model.body_rootid[model.body(body).id]
+    pts = [
+        _corners(model, data, g)
+        for g in range(model.ngeom)
+        if model.body_rootid[model.geom_bodyid[g]] == root and (model.geom_contype[g] or model.geom_conaffinity[g])
+    ]
+    local = (np.concatenate(pts) - data.body(body).xpos) @ data.body(body).xmat.reshape(3, 3)
+    return [local.min(0).tolist(), local.max(0).tolist()]
+
+
 def house_model(episode, robot_dir, *, baked=False):
     spec = mj.MjSpec.from_file(str(episode / "scene.xml"))
-    objects = {x["body"] for x in read(episode / "task_manifest.json")["bindings"]}
     install_room_doors(spec, read(episode / "room_doors.json"))
-    for body in spec.bodies:
-        if body.name not in objects:
-            for joint in list(body.joints):
-                if joint.type == mj.mjtJoint.mjJNT_FREE:
-                    spec.delete(joint)
     bot = mj.MjSpec.from_string(ET.tostring(robot_xml(robot_dir), encoding="unicode"))
     spec.attach(bot, prefix="", frame=spec.worldbody.add_frame(pos=[0, 0, 0.127]))
     model = spec.compile()
@@ -74,20 +84,17 @@ class HouseSkills(LinearBotSkillInterface):
         self.by_role = {i["role"]: i for i in self.items}
         self.table = "dining_table_dining_room_main"
         graph = read(episode / "room_graph.json")
-        if (
-            len(graph["rooms"]) != 2
-            or len(graph["connections"]) != 1
-            or graph["connections"][0]["initial_state"] != "open"
-        ):
-            raise ValueError("This pilot requires a two-room house with an open kitchen–dining doorway")
-        self.portal = np.asarray(graph["connections"][0]["center"])
+        if any(c["initial_state"] != "open" for c in graph["connections"]):
+            raise ValueError("LinearBot house datagen requires open room doors")
+        self.graph = graph
         self.heat = {i["role"]: {} for i in self.items if i["category"] == "pot"}
         self.knobs = self.manifest.get("fixture_bindings", {})
         self.init_state = read(episode / "initial_snapshot.json")
         handles = {}
         for item in self.items:
             # Pinch the rim of a wide vessel. Positions are in the asset frame.
-            bounds = read(Path(item["setup"]["model_xml"]).with_name("metadata.json"))["bounds"]
+            meta = Path(item["setup"]["model_xml"]).with_name("metadata.json")
+            bounds = read(meta)["bounds"] if meta.exists() else local_bounds(model, item["body"])
             # Use the instantiated bounding box when available (including scene scaling).
             box_name = item["body"].removesuffix("_main") + "_reg_bbox"
             box = mj.mj_name2id(model, mj.mjtObj.mjOBJ_GEOM, box_name)
@@ -174,20 +181,168 @@ class HouseSkills(LinearBotSkillInterface):
         length = np.linalg.norm(end[:2] - start[:2])
         if length < 0.004 and abs(end[2] - start[2]) < 0.01:
             return
-        self.interpolate(self.base_ids, end, max(0.35, length / 0.52, abs(end[2] - start[2]) / 0.75))
+        # Carry payloads gently: pinch grasps slip under base acceleration. Empty, the teleop base limits apply
+        # (interpolate() enforces their peak speed and acceleration).
+        L = self.BASE_LIMITS
+        speed, turn = getattr(self, "carry_limits", (0.30, 0.45)) if self.held else (L["linear_speed"], L["yaw_speed"])
+        if os.environ.get("CES_DEBUG_DRIVE") and self.held:
+            print("drive debug", dict(held=dict(self.held), speed=speed, turn=turn, length=round(float(length), 3),
+                  frames={k: (v or {}).get("mode") for k, v in getattr(self, "grasp_frames", {}).items()}), flush=True)
+        self.interpolate(self.base_ids, end, max(0.35, length / speed, abs(end[2] - start[2]) / turn))
         for _ in range(120):
             actual = np.array([self.d.joint(NS + "base_" + k).qpos[0] for k in ("x", "y", "theta")])
             if np.linalg.norm(actual[:2] - end[:2]) < 0.015 and abs(actual[2] - end[2]) < 0.035:
                 break
             self.step()
         else:
-            raise RuntimeError(f"House route blocked at {actual.round(3)} targeting {end.round(3)}")
+            hits = self.touching() if hasattr(self, "touching") else []
+            raise RuntimeError(f"House route blocked at {actual.round(3)} targeting {end.round(3)} {hits}")
         self.verify_held()
 
+    def robot_outline(self):
+        """Planar collision points of the robot and held payloads, relative to the base."""
+        from .navigation import _corners
+
+        base = np.array([self.d.joint(NS + "base_" + k).qpos[0] for k in ("x", "y")])
+        held = {self.m.body_rootid[self.m.body(item).id] for item in self.held.values()}
+        points = []
+        for g in range(self.m.ngeom):
+            body = self.m.geom_bodyid[g]
+            if not (self.m.geom_contype[g] or self.m.geom_conaffinity[g]):
+                continue
+            if self.m.body(body).name.startswith(NS) or self.m.body_rootid[body] in held:
+                points.append(_corners(self.m, self.d, g)[:, :2] - base)
+        points = np.concatenate(points)
+        # Small margin around the outline for tracking error.
+        center = points.mean(0)
+        return center + (points - center) * (1 + 0.04 / max(np.linalg.norm(points - center, axis=1).max(), 0.1))
+
+    def floor_grid(self):
+        from .navigation import FloorGrid
+
+        roots = {self.m.body_rootid[self.m.body(i["body"]).id] for i in self.items}
+        return FloorGrid(self.m, self.d, {b for b in range(self.m.nbody) if self.m.body_rootid[b] in roots})
+
+    def route_to(self, goal, yaw):
+        """Drive clear floor to goal and arrive at yaw, turning where the outline fits."""
+        for hand, item in self.held.items():
+            # A payload that slipped out would otherwise stay in the outline wherever it fell and surface as a
+            # misleading "No floor route" (demo100 Return Batches 2, 2026-12-12).
+            gap = float(np.linalg.norm(self.d.xpos[self.m.body(item).id] - self.d.site_xpos[self.sites[hand]]))
+            if gap > 0.45:   # loose enough for large payloads such as a basket held by its handle
+                raise RuntimeError(f"{hand} dropped {item} before driving ({gap:.2f} m from the gripper)")
+        grid = self.floor_grid()
+        outline = self.robot_outline()
+        start = np.array([self.d.joint(NS + "base_" + k).qpos[0] for k in ("x", "y")])
+        a = self.targets[self.base_ids][2]
+        yaw = a + ((yaw - a + np.pi) % (2 * np.pi) - np.pi)
+        route, mode = None, None
+        # demo100 (user 2026-12-13): travel facing forward -- turn in place, drive along the heading. The old
+        # fixed-heading planner (sideways/backward translation) is only a logged last resort.
+        planners = [("forward", grid.forward_route)]
+        # v3 2026-12-16 (user: demos must not drive backward/sideways): when no forward route exists, only the two
+        # ends may be short local fixed-heading shuffles (<= LOCAL_END_M, out of a tight dock / into the next one);
+        # the travel between them is forward. The old whole-route fixed-heading fallback (2-4.5 m sideways or
+        # backward legs in 14 v2 demos) is off unless CES_LB_SIDEWAYS_FALLBACK=1.
+        planners.append(("forward+local_ends", lambda s, g, o, a0, a1: self.forward_with_local_ends(grid, s, g, o, a0, a1)))
+        if os.environ.get("CES_LB_SIDEWAYS_FALLBACK", "0") == "1":
+            planners.append(("fixed_heading", grid.oriented_route))
+        for mode, plan in planners:
+            radii = (0.0, 0.08, 0.16, 0.24)
+            if mode == "forward" and not grid.config_blocked(grid.footprint_cells(outline, 0.0))[grid.cell(start)]:
+                radii = (0.0,)   # the start fits: side-stepping to nearby entries would not be forward travel
+            if mode == "forward+local_ends":
+                radii = (0.0,)   # searches its own short exits
+            for radius in radii:
+                # Docked poses sit beside furniture; search a little way out.
+                entries = [start] if radius == 0 else [start + radius * np.array([np.cos(t), np.sin(t)]) for t in np.linspace(0, 2 * np.pi, 12, endpoint=False)]
+                for entry in entries:
+                    route = plan(entry, goal, outline, a, yaw)
+                    if route is not None:
+                        route = [(entry, a), *route] if radius else route
+                        break
+                if route is not None:
+                    break
+            if route is not None:
+                break
+        if route is None:
+            if os.environ.get("CES_DEBUG_DIR"):
+                blocked = grid.config_blocked(grid.footprint_cells(outline, 0.0))
+                np.savez_compressed(Path(os.environ["CES_DEBUG_DIR"]) / f"noroute_{len(self.events)}.npz", blocked=blocked,
+                                    start=start, goal=np.asarray(goal), a=a, yaw=yaw, outline=np.asarray(outline),
+                                    origin=np.asarray(getattr(grid, "origin", [0, 0])), res=getattr(grid, "res", 0.0),
+                                    debug=json.dumps(getattr(grid, "forward_debug", {}), default=str))
+            raise RuntimeError(f"No floor route for the robot outline from {start.round(2)} to {np.round(goal, 2)}")
+        self.events[-1].setdefault("route_modes", []).append(mode)
+        self.events[-1].setdefault("route", []).append([[*np.round(p, 3).tolist(), round(float(t), 3)] for p, t in route])
+        previous = a
+        for p, t in route:
+            self.drive(*p, previous)
+            if abs(t - previous) > 1e-6:
+                self.drive(*p, t)
+                previous = t
+
+    LOCAL_END_M = 1.5
+
+    def forward_with_local_ends(self, grid, start, goal, outline, a0, a1):
+        """Forward travel between two short fixed-heading end moves (each <= LOCAL_END_M)."""
+        def fits(p, rel):
+            c = grid.cell(p)
+            free = ~grid.config_blocked(grid.footprint_cells(outline, rel))
+            return 0 <= c[0] < free.shape[0] and 0 <= c[1] < free.shape[1] and free[c]
+
+        def ring(centre, rel):
+            pts = [centre + r * np.array([np.cos(t), np.sin(t)])
+                   for r in np.arange(0.15, self.LOCAL_END_M + 1e-6, 0.15) for t in np.linspace(0, 2 * np.pi, 16, endpoint=False)]
+            return [p for p in pts if fits(p, rel)]
+
+        rel1 = (a1 - a0 + np.pi) % (2 * np.pi) - np.pi
+        # out of the dock: keep the heading, shortest clear shuffle first
+        if fits(start, 0.0):
+            heads = [(start, [])]
+        else:
+            heads = []
+            for p in ring(start, 0.0)[:24]:
+                r = grid.oriented_route(start, p, outline, a0, a0)
+                if r is None and np.linalg.norm(p - start) <= 0.25:
+                    r = [(start, a0), (p, a0)]      # a docked start may itself overlap the inflated map
+                if r is not None and sum(np.linalg.norm(np.subtract(r[i + 1][0], r[i][0])) for i in range(len(r) - 1)) <= self.LOCAL_END_M:
+                    heads.append((p, r))
+                if len(heads) >= 3:
+                    break
+        tails = []
+        for p in sorted(ring(goal, rel1), key=lambda p: np.linalg.norm(p - goal))[:24]:
+            r = grid.oriented_route(p, goal, outline, a1, a1)
+            if r is not None and sum(np.linalg.norm(np.subtract(r[i + 1][0], r[i][0])) for i in range(len(r) - 1)) <= self.LOCAL_END_M:
+                tails.append((p, r))
+            if len(tails) >= 3:
+                break
+        if fits(goal, rel1):
+            tails.insert(0, (goal, []))
+        for s, head in heads:
+            for g, tail in tails:
+                mid = grid.forward_route(s, g, outline, a0, a1, max_expand=1_500_000)
+                if mid is not None:
+                    self.local_end_moves = [len(head) > 0, len(tail) > 0]
+                    return [*head, *mid, *tail]
+        return None
+
+    def undock(self, outward, yaw, longest=0.64):
+        """Back straight away from the fixture as far as the floor allows."""
+        x, y, _ = self.targets[self.base_ids]
+        grid = self.floor_grid()
+        free = ~grid.config_blocked(grid.footprint_cells(self.robot_outline()))
+        for t in (longest, 0.5, 0.4, 0.3, 0.2, 0.12):
+            end = np.array([x, y]) + outward * t
+            if free[grid.cell(end)]:
+                self.drive(*end, yaw)
+                return t
+        return 0.0
+
     @timed_skill
-    def dock_house(self, point, room, hand="right", distance=0.58, lift=0.49, lateral_shift=None):
+    def dock_house(self, point, room, hand="right", distance=0.58, lift=0.49, lateral_shift=None, outward=None):
         self.event("navigate", room=room, hand=hand, target=np.round(point, 3).tolist())
-        outward = np.asarray(self.manifest["outward"][room])
+        outward = np.asarray(self.manifest["outward"][room] if outward is None else outward, float)
         yaw = np.arctan2(-outward[1], -outward[0]) + np.pi / 2
         lateral = np.array([np.cos(yaw), np.sin(yaw)])
         shift = {"right": 0.22, "left": -0.22, "both": 0}[hand] if lateral_shift is None else lateral_shift
@@ -195,25 +350,68 @@ class HouseSkills(LinearBotSkillInterface):
         x, y, a = self.targets[self.base_ids]
         # Undock before travelling laterally or rotating with extended arms.
         if hasattr(self, "last_outward"):
-            back = np.array([x, y]) + self.last_outward * 0.64
-            self.drive(*back, a)
+            self.undock(np.asarray(self.last_outward, float)[:2], a)
             if not self.held and (lift < 0.30 or min(self.tcp(side)[2] for side in ("left", "right")) < 1.13):
                 # The dining table is lower than the kitchen counter. Retract in the
                 # aisle before approaching the taller counter with empty hands.
                 ids = np.concatenate(list(self.aids.values()))
                 self.interpolate(ids, np.zeros(len(ids)), max(0.5, np.max(abs(self.targets[ids])) / 1.3))
-        if (y - self.portal[1]) * (target[1] - self.portal[1]) < 0:
-            sign = np.sign(y - self.portal[1])
-            self.drive(self.portal[0], self.portal[1] + sign * 1.20, a)
-            self.drive(self.portal[0], self.portal[1] - sign * 1.20, a)
         approach = target + outward * 0.62
-        self.drive(*approach, a)
-        self.drive(*approach, yaw)
+        # v2 2026-12-13: the first sliding shift that fits can still be unroutable for forward travel (a counter
+        # stop squeezed beside a tall cabinet: Dinner Service 1, Dish Refill 2, Art Supplies 0 "No floor route").
+        # Try the other fitting shifts and line-up distances before giving up; unchanged when the first one routes.
+        options = []
+        for back in (0.62, 0.45, 0.8, 0.35, 1.0):
+            for opt in self.slide_clear_of_corner(target, target + outward * back, lateral, yaw, every=True):
+                if not any(np.allclose(opt[1], o[1]) for o in options):
+                    options.append(opt)
+        for k, (target, approach, shift) in enumerate(options):
+            try:
+                self.route_to(approach, yaw)
+            except RuntimeError as exc:
+                if "No floor route" not in str(exc) or k == len(options) - 1:
+                    raise
+                continue
+            if shift:
+                self.events[-1]["corner_shift_m"] = shift
+            break
         lift_id = self.m.actuator(NS + "lift_joint_act").id
         if abs(self.targets[lift_id] - lift) > 0.003:
             self.interpolate([lift_id], np.array([lift]), max(0.5, abs(self.targets[lift_id] - lift) / 0.18))
         self.drive(*target, yaw)
         self.last_outward = outward
+
+    def slide_clear_of_corner(self, target, approach, lateral, yaw, every=False):
+        """demo100: fixtures and items near a counter corner or wall leave no room for the wide base straight in
+        front. Slide the dock along the counter (up to 0.6 m) until the base fits at the dock and its approach;
+        unchanged when it already fits."""
+        grid = self.floor_grid()
+        outline = self.robot_outline()
+        a = self.targets[self.base_ids][2]
+        free = ~grid.config_blocked(grid.footprint_cells(outline, yaw - a))
+
+        def fits(xy):
+            c = grid.cell(xy)
+            return 0 <= c[0] < free.shape[0] and 0 <= c[1] < free.shape[1] and free[c]
+
+        found = []
+        for shift in (0.0, 0.1, -0.1, 0.2, -0.2, 0.3, -0.3, 0.4, -0.4, 0.5, -0.5, 0.6, -0.6):
+            t, p = target + shift * lateral, approach + shift * lateral
+            if fits(p) and fits(t):
+                if not every:
+                    if shift:
+                        self.events[-1]["corner_shift_m"] = shift
+                    return t, p
+                found.append((t, p, shift))
+        if every:
+            if not found:
+                # The final dock sits close to the counter, inside the inflated map (Dinner Service 1 corner cup):
+                # accept shifts whose line-up point is clear; the last straight drive-in is physical.
+                found = [(target + sh * lateral, approach + sh * lateral, sh)
+                         for sh in (0.0, 0.1, -0.1, 0.2, -0.2, 0.3, -0.3, 0.4, -0.4, 0.5, -0.5, 0.6, -0.6)
+                         if fits(approach + sh * lateral)]
+            return found or [(target, approach, 0.0)]
+        return target, approach
 
     def approach_release(self, item, destination, sides, at):
         if len(sides) != 2 or item not in self.cookware:
@@ -277,14 +475,24 @@ class HouseSkills(LinearBotSkillInterface):
             candidates = [("both", 0.48, shift, 0) for shift in (0.035, 0, -0.035)]
         else:
             candidates = [(hand, 0.58, None, 0) for hand in hands]
+            if source == "kitchen":
+                # v2 2026-12-14: a counter item next to the L-corner had no straight-in dock with IK for either hand
+                # (8 office demos, x 4.0-4.4 beside the corner). Fall back to docking at +-35 deg, diagonally out of
+                # the corner. Straight-in stays first; failed trials are rewound like the hand alternatives.
+                candidates += [(hand, 0.58, None, ang) for ang in (-35, 35) for hand in hands]
+            # v2 2026-12-14: the table release missed IK by 1-1.6 cm from the 0.58 m dock at both art-table spots
+            # (Painting Station 1, classroom 3). Last resort: the same trial with the destination dock 6 cm closer.
+            candidates += [(hand, 0.58, None, 0, 0.52) for hand in hands]
         # An oracle demonstration contains one continuous successful physical path.
         # Failed alternatives and their reasons remain in hand_trials.
         saved_data = copy.copy(self.d) if len(candidates) > 1 else None
         fields = ("targets", "held", "offsets", "waits", "heat", "release_evidence", "goals")
         saved = {k: copy.deepcopy(getattr(self, k)) for k in fields}
+        scorer = getattr(self, "scorer", None)   # demo100: heating time must rewind with the simulator
+        saved_scorer = copy.deepcopy((scorer.on, scorer.duration, scorer.opened)) if scorer is not None else None
         previous_outward = getattr(self, "last_outward", None)
         steps, events = len(self.frames), len(self.events)
-        for n, (hand, distance, shift, angle) in enumerate(candidates):
+        for n, (hand, distance, shift, angle, *closer) in enumerate(candidates):
             mass, span = self.load_specs[body]
             trial = dict(item=item["role"], hand=hand, mass_kg=mass, span_m=span, reason=reason)
             self.hand_trials.append(trial)
@@ -300,6 +508,8 @@ class HouseSkills(LinearBotSkillInterface):
                     x, y = radius * local[:2]
                 h.update(left=(-x, -y, rim_z), right=(x, y, rim_z))
                 trial.update(rim_angle_deg=angle, dock_distance_m=distance, lateral_shift_m=shift)
+            if closer:
+                trial.update(place_dock_distance_m=closer[0])
             elif hand != "both":
                 if item["category"] == "bowl":
                     h["any"] = h[hand]
@@ -308,15 +518,26 @@ class HouseSkills(LinearBotSkillInterface):
                     x = h["left" if hand == "right" else "right"][0]
                     h["any"] = (x, 0, h["any"][2])
             try:
-                self.dock_house(self.xyz(body), source, hand, distance=distance, lateral_shift=shift, lift=mast_height)
+                tilt = None
+                if angle and not vessel:
+                    o = np.asarray(self.manifest["outward"][source], float)[:2]
+                    c, s_ = np.cos(np.radians(angle)), np.sin(np.radians(angle))
+                    tilt = np.array([c * o[0] - s_ * o[1], s_ * o[0] + c * o[1]])
+                    trial.update(dock_angle_deg=angle)
+                self.dock_house(self.xyz(body), source, hand, distance=distance, lateral_shift=shift, lift=mast_height,
+                                outward=tilt)
                 lift = 0.15 if item["category"] == "bowl" and hand == "left" else 0.12
                 self.pick(body, hand=hand, lift_distance=lift)
                 trial["picked"] = True
+                if hand != "both" and hasattr(self, "stow"):
+                    # v3 2026-12-16: carry the load in close; left at the pick reach the outline is ~0.7 m long and
+                    # the robot finds no forward route (it drove backward/sideways in v2: family_dinner_0).
+                    self.stow(hand, self.d.site_xmat[self.sites[hand]].reshape(3, 3).copy())
                 self.dock_house(
                     target,
                     room,
                     hand,
-                    distance=0.54 if on_stove else distance,
+                    distance=0.54 if on_stove else (closer[0] if closer else distance),
                     lateral_shift=shift if vessel else None,
                     lift=mast_height,
                 )
@@ -334,6 +555,8 @@ class HouseSkills(LinearBotSkillInterface):
                 self.d = copy.copy(saved_data)
                 for key, value in saved.items():
                     setattr(self, key, copy.deepcopy(value))
+                if saved_scorer is not None:
+                    scorer.on, scorer.duration, scorer.opened = copy.deepcopy(saved_scorer)
                 if previous_outward is None:
                     self.__dict__.pop("last_outward", None)
                 else:
@@ -507,7 +730,9 @@ def main():
     )
     args = parser.parse_args()
     if not args.robot_dir:
-        parser.error("Supply --robot-dir or CES_LINEARBOT_DIR")
+        # CES_LINEARBOT_DIR, else the pinned v8 model from Hugging Face (robot/linearbot_assets.py)
+        from cross_episode_sim.robot.linearbot_assets import linearbot_asset_dir
+        args.robot_dir = linearbot_asset_dir()
     args.output.mkdir(parents=True, exist_ok=False)
     model, _ = house_model(args.episode, args.robot_dir)
     raise SystemExit(

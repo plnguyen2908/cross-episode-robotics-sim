@@ -249,3 +249,20 @@ December 9: the v4 videos are re-rendered in place with bakes
 (`scripts/rerender_onboard_videos.py`, default `--visuals baked`), and the wrist
 and navigation memory are rebuilt from baked renders; offline renders of saved
 episodes use `visuals/saved.saved_layout_model`.
+
+## Realistic looks are the datagen default — user decision, December 21, 2026
+
+New data generation uses the realistic Blender looks without flags: the v4
+generator (`generation.fixed_layout_dataset_v4`) and `scripts/demo100_configs.py`
+write `scene.appearance.realistic`, `ground_furniture` and `furnish` (one sampled
+look seed) instead of the old flat colour themes. That turns on real floor, wall,
+cabinet and countertop finishes, the Cycles light bake, room dressing, real
+furniture models, added furniture for every room and the approved textured task
+objects (`generation/appearance.py`). This is a new distribution: write new
+batches to a fresh folder; saved v4 configs keep their meaning.
+`scripts/prepare_eval_data.py --datagen` installs the data these defaults read
+(`<data>/datagen`: object looks, office/classroom layouts, prefab index, v4
+fine-tuning houses and templates; plus their bakes). Bundle files store
+`${TOKEN}` paths; fixed houses carry `portable_sha256` for installed copies.
+The v8 LinearBot (YAM arms, D405 wrist cameras) comes from
+`robot/linearbot_assets.py` unless `CES_LINEARBOT_DIR` is set.

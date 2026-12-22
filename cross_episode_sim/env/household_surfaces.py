@@ -142,7 +142,11 @@ def candidates(controller, role, obj):
             return (-min(gaps) if gaps else 0., float(p[:2] @ outward), float(p[0]))
         return sorted(result,key=order)
     center=(lo+hi)/2
-    return sorted(result,key=lambda p:float(np.linalg.norm(p[:2]-center[:2])))
+    # demo100 2026-12-13: a centred first bowl filled the narrow classroom-4 cabinet, leaving no site for the
+    # second (Clear Dishes 0). Prefer central sites that still leave room for another item of this size.
+    def leaves_room(p):
+        return any(np.any(np.abs(q[:2]-p[:2]) >= 2*radius) for q in result)
+    return sorted(result,key=lambda p:(not leaves_room(p), float(np.linalg.norm(p[:2]-center[:2]))))
 
 
 def supported_by_floor(controller, object_bodies, floor_geom):

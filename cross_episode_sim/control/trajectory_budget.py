@@ -1,13 +1,13 @@
 """Length-aware live retiming; duration targets never override motion bounds."""
 import numpy as np
 
-# Simulation command limits, not a specification for real robot hardware.
-NAVIGATION_LIMITS = dict(linear_speed=2.8, yaw_speed=4.2,
-                         linear_acceleration=5.5, yaw_acceleration=16.)
-
-
-FIXTURE_NAVIGATION_LIMITS = dict(linear_speed=1.2, yaw_speed=1.8,
-                                 linear_acceleration=.8, yaw_acceleration=3.)
+# demo100 v3 2026-12-16 (user): the Franka base uses the TidyBot++ base_controller.py defaults: max_vel
+# (0.5 m/s, 0.5 m/s, 1.57 rad/s), max_accel (0.25 m/s^2, 0.25 m/s^2, 0.79 rad/s^2). These replace the old
+# simulation limits (navigation 2.8 m/s, 4.2 rad/s, 5.5 m/s^2, 16 rad/s^2; fixture 1.2, 1.8, 0.8, 3).
+BASE_LIMITS = dict(linear_speed=.5, yaw_speed=1.57,
+                   linear_acceleration=.25, yaw_acceleration=.79)
+NAVIGATION_LIMITS = dict(BASE_LIMITS)
+FIXTURE_NAVIGATION_LIMITS = dict(BASE_LIMITS)
 
 def remaining_seconds(c, reserve=0.):
     start = getattr(c, '_atomic_motion_start', None)

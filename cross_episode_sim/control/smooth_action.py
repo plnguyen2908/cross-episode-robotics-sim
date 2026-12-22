@@ -63,8 +63,10 @@ def configure(c):
     c.direct_carry_departure_experiment = True
     c.centered_carry_experiment = True
     c.adaptive_motion_settling = True
-    c.args.nav_speed = .8
-    c.args.turn_speed = 1.5
+    # demo100 v3: plan at a mean the TidyBot++ peak limits can follow (min-jerk peak = 1.875 x mean).
+    from .trajectory_budget import BASE_LIMITS
+    c.args.nav_speed = BASE_LIMITS['linear_speed']/1.875
+    c.args.turn_speed = BASE_LIMITS['yaw_speed']/1.875
     c.args.motion_slowdown = .12
 
 
@@ -174,9 +176,11 @@ def navigation_segments(c, segments):
     # their bends a second time and invalidate the forward-tracking limits.
     scale=1. if fast(c) else factor(c,'navigation')
     result=[TimedSegment(s,s.duration/(1. if s.kind=='reverse' else scale)) for s in segments]
-    if (fast(c) and getattr(c, '_atomic_motion_start', None) is not None) or getattr(c, 'holding_loaf', False):
+    if True:  # demo100 v3: every route is retimed under the base limits
         from .trajectory_budget import remaining_seconds, route_durations, NAVIGATION_LIMITS, FIXTURE_NAVIGATION_LIMITS
-        budget = remaining_seconds(c, reserve=max(1., .3*len(segments)))
+        budget = (remaining_seconds(c, reserve=max(1., .3*len(segments)))
+                  if (fast(c) and getattr(c, '_atomic_motion_start', None) is not None)
+                  or getattr(c, 'holding_loaf', False) else float('inf'))
         limits = (FIXTURE_NAVIGATION_LIMITS
                   if getattr(c, '_public_door_reposition', None) is not None
                   else NAVIGATION_LIMITS)
@@ -184,7 +188,7 @@ def navigation_segments(c, segments):
             limits={k:min(v,CARRY_NAVIGATION_LIMITS[k]) for k,v in limits.items()}
         durations, floors = route_durations(segments, budget, limits=limits)
         result = [TimedSegment(s,float(t)) for s,t in zip(segments,durations)]
-        c.record(trajectory_budget=dict(kind='navigation', remaining_seconds=budget,
+        c.record(trajectory_budget=dict(kind='navigation', remaining_seconds=budget if np.isfinite(budget) else None,
                  command_limits=dict(limits),
                  path_length_m=sum(s.length for s in segments),
                  minimum_bounded_seconds=float(floors.sum()),
