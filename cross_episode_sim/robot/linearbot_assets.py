@@ -13,9 +13,13 @@ def linearbot_asset_dir() -> Path:
     else:
         from huggingface_hub import snapshot_download
 
+        from cross_episode_sim.paths import DATA_DIR
+
+        # Real files, not the hub cache: its links point at extension-less blobs and MuJoCo picks the
+        # mesh decoder from the file extension of the resolved path.
         snapshot = snapshot_download(
             repo_id=REPO_ID, repo_type="dataset", revision=REVISION,
-            allow_patterns=["robots/linearbot/**"],
+            allow_patterns=["robots/linearbot/**"], local_dir=DATA_DIR / "linearbot_assets" / REVISION[:12],
         )
         directory = Path(snapshot) / "robots" / "linearbot"
     if not (directory / "linearbot_holobase.xml").is_file():
