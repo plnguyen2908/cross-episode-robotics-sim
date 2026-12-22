@@ -16,6 +16,7 @@ from pathlib import Path
 
 import mujoco as mj
 import numpy as np
+from scipy.spatial.transform import Rotation, Slerp
 from scipy.optimize import least_squares
 
 from cross_episode_sim.evaluation.composite_goals import CompositeEvaluator
@@ -91,6 +92,38 @@ class HouseholdSkills(HouseSkills):
         super().step()
         if self.scorer is not None:
             self.scorer.observe(self.d)
+        if self.held and os.environ.get("CES_DEBUG_GRIP"):
+            # Debug only: report the first step a held item loses either fingertip, with what it touches then.
+            lost = getattr(self, "_grip_lost", set())
+            for side, item in self.held.items():
+                if (side, item) not in lost and not self.fingers_touch(item, side):
+                    lost.add((side, item))
+                    root = self.m.body_rootid[self.m.body(item).id]
+                    touches = sorted({self.m.body(int(self.m.body_rootid[self.m.geom_bodyid[g]])).name + ":" + (self.m.geom(g).name or str(g))
+                                      for c in self.d.contact for g in (c.geom1, c.geom2)
+                                      if root in self.m.body_rootid[self.m.geom_bodyid[[c.geom1, c.geom2]]]
+                                      and self.m.body_rootid[self.m.geom_bodyid[g]] != root})
+                    print("grip first lost", side, item, "t", round(float(self.d.time), 2), "item", self.xyz(item).round(3).tolist(),
+                          "tcp", {s: self.tcp(s).round(3).tolist() for s in self.held}, "touches", touches,
+                          "last event", self.events[-1] if self.events else None, flush=True)
+            self._grip_lost = {k for k in lost if k in self.held.items()}
+            placing = bool(self.events) and self.events[-1].get("skill") == "place" and float(self.d.time) - self.events[-1]["start_s"] < 2.0
+            if placing and round(float(self.d.time) / 0.02) % 3 == 0:
+                for side in self.held:
+                    qa = self.m.jnt_dofadr[[self.m.actuator_trnid[a, 0] for a in self.aids[side]]]
+                    lift = self.m.joint(NS + "lift_joint").dofadr[0]
+                    print("place trace", side, "t", round(float(self.d.time), 2), "arm qvel", np.round(self.d.qvel[qa], 2).tolist(),
+                          "lift v", round(float(self.d.qvel[lift]), 3), "base v",
+                          [round(float(self.d.joint(NS + "base_" + k).qvel[0]), 3) for k in ("x", "y", "theta")],
+                          "fingers", [round(float(self.d.joint(NS + f"joint{j}_{SIDES[side]}").qpos[0]), 4) for j in (7, 8)], flush=True)
+            if round(float(self.d.time) / 0.02) % 25 == 0:
+                for side, item in self.held.items():
+                    fq = [round(float(self.d.joint(NS + f"joint{j}_{SIDES[side]}").qpos[0]), 4) for j in (7, 8)]
+                    print("grip trace", side, "t", round(float(self.d.time), 2), "dz", round(float(self.tcp(side)[2] - self.xyz(item)[2]), 3),
+                          "dxy", np.round(self.tcp(side)[:2] - self.xyz(item)[:2], 3).tolist(), "fingers", fq,
+                          "ctrl", np.round(self.d.ctrl[np.atleast_1d(self.fingers[side])], 4).tolist(),
+                          "force", np.round(self.d.actuator_force[np.atleast_1d(self.fingers[side])], 2).tolist(),
+                          "touch", self.fingers_touch(item, side), flush=True)
 
     def state(self):
         return self.scorer.snapshot(self.d)
@@ -1632,6 +1665,12 @@ class HouseholdSkills(HouseSkills):
             print("lift place", dict(lift0=round(lift0, 3), plan_lift=round(plan["lift"], 3), rise_by=round(rise_by, 3),
                   entry_z=round(float(entry[2]), 3), at_z=round(float(at[2]), 3), tcp=self.tcp(hand).round(3).tolist(),
                   by_lift=bool(by_lift), hi=hi), flush=True)
+            Rc = self.d.site_xmat[self.sites[hand]].reshape(3, 3)
+            q_now = self.d.qpos[self.joints[hand]]
+            q_rel = self.solve(hand, at, R)
+            print("release turn", hand, "deg", round(float(np.degrees(np.arccos(np.clip((np.trace(Rc.T @ R) - 1) / 2, -1, 1)))), 1),
+                  "joint change", None if q_rel is None else np.round(q_rel - q_now, 2).tolist(),
+                  "grasp", self.grasp_frames.get(hand, {}).get("mode"), flush=True)
         if by_lift:
             # Arm and lift together from the carry pose to the release posture raised by rise_by: raising the lift
             # first pushed a high-carried bowl into the wall cabinet (office, r84).
@@ -1655,18 +1694,30 @@ class HouseholdSkills(HouseSkills):
             # single move only when a waypoint has no IK. Same end posture as before.
             start, end_ = self.tcp(hand).copy(), at + [0, 0, rise_by]
             n = max(2, int(np.ceil(np.linalg.norm(end_ - start) / 0.03)))
-            path, q_prev = [], self.d.qpos[self.joints[hand]].copy()
-            for i in range(1, n + 1):
-                u = i / n
-                # Seeded from the previous waypoint and kept near it, so the arm stays on one IK branch.
-                # The first waypoint also turns the wrist into the release frame, so it may change more.
-                q = self.solve(hand, start + (end_ - start) * u, R, lift=lift0 + rise_by * u, seed=q_prev,
-                               max_change=None if i == 1 else 0.5)
-                if q is None:
-                    path = None
-                    break
-                q_prev = q
-                path.append(np.r_[q, lift0 + rise_by * u])
+            q_here = self.d.qpos[self.joints[hand]].copy()
+
+            def line(turn):
+                """Waypoints seeded from the previous one. turn=True also spreads the wrist turn into the release
+                frame over the path, every step limited to 0.5 rad; turn=False turns it on the first step."""
+                out, q_prev = [], q_here
+                Rc = Rotation.from_matrix(self.d.site_xmat[self.sites[hand]].reshape(3, 3).copy())
+                Rr = Rotation.from_matrix(R)
+                slerp = Slerp([0.0, 1.0], Rotation.concatenate([Rc, Rr]))
+                for i in range(1, n + 1):
+                    u = i / n
+                    Ru = slerp(u).as_matrix() if turn else R
+                    q = self.solve(hand, start + (end_ - start) * u, Ru, lift=lift0 + rise_by * u, seed=q_prev,
+                                   max_change=0.5 if turn or i > 1 else None)
+                    if q is None:
+                        return None
+                    q_prev = q
+                    out.append(np.r_[q, lift0 + rise_by * u])
+                return out
+
+            # v8 2026-12-21: turning the wrist on the first step re-posed the whole left arm at once (shoulder
+            # 2.45 rad for a 92 deg wrist turn) and the small box pinched near its top slid out of the jaws
+            # (archive storage, two-object carry r104-r110). Spread the turn first; keep the old path otherwise.
+            path = line(True) or line(False)
             if path:
                 prev_goal = self.targets[ids].copy()
                 for wp in path:
@@ -1705,10 +1756,22 @@ class HouseholdSkills(HouseSkills):
                 # Rise in place first: the move from the carry pose swept a hanging bottle through a counter basket
                 # (demo100 Cooler Refill 0, 2026-12-13).
                 self.pose({hand: (np.r_[cur[:2], entry[2]], R)}, speed=0.5)
-            self.pose({hand: (entry, R)}, speed=0.6)
+            if not enclosed and not basket:
+                # Open surface: arrive 10 cm above the entry first. The joint-space move from the carry pose dipped
+                # the hanging cup onto the table 15 cm short of the spot and the move on dragged it out of the
+                # jaws and off the edge (painting station, two-object carry, r111/r113/r114).
+                try:
+                    self.pose_exact(hand, entry + [0, 0, 0.10], R, speed=0.6, tries=2)
+                except RuntimeError:
+                    pass
+            # Re-aimed like `above` below, in case the loaded arm stops short.
+            self.pose_exact(hand, entry, R, speed=0.6, tries=3)
             if os.environ.get("CES_DEBUG_DIR"):
                 print("at entry", self.xyz(body).round(3), self.touching(), flush=True)
-            self.pose({hand: (above, R)}, speed=0.5)
+            # v8 2026-12-22: re-aim by the measured TCP error (as the lowering below does). The soft YAM elbow (kp 10)
+            # sagged 0.4-0.5 rad at the 0.58 m table dock, so the cup touched down 13-16 cm short and one fell off the
+            # table edge (painting station, r111). The elbow is far from its 10 N m limit, so re-aiming reaches it.
+            self.pose_exact(hand, above, R, speed=0.5, tries=3)
             if os.environ.get("CES_DEBUG_DIR"):
                 print("at above", self.xyz(body).round(3), self.touching(), flush=True)
             # Lower in 5 mm steps until the load rests on the support: a load that
@@ -1719,7 +1782,12 @@ class HouseholdSkills(HouseSkills):
                 if landed():
                     break
         if os.environ.get("CES_DEBUG_DIR"):
-            print("pre-relieve q err", np.round(self.targets[self.aids[hand]] - self.d.qpos[self.joints[hand]], 3), "tcp", self.tcp(hand).round(3), flush=True)
+            print("pre-relieve q err", np.round(self.targets[self.aids[hand]] - self.d.qpos[self.joints[hand]], 3), "tcp", self.tcp(hand).round(3),
+                  "robot-robot", sorted({f"{self.m.body(self.m.geom_bodyid[c.geom1]).name}~{self.m.body(self.m.geom_bodyid[c.geom2]).name}" for c in self.d.contact
+                                         if self.m.geom_bodyid[c.geom1] in self.robot_bodies and self.m.geom_bodyid[c.geom2] in self.robot_bodies}),
+                  "held-other", {s: sorted({self.m.body(self.m.geom_bodyid[c.geom1 if self.m.body_rootid[self.m.geom_bodyid[c.geom2]] == self.m.body_rootid[self.m.body(it).id] else c.geom2]).name
+                                            for c in self.d.contact if self.m.body_rootid[self.m.body(it).id] in (self.m.body_rootid[self.m.geom_bodyid[c.geom1]], self.m.body_rootid[self.m.geom_bodyid[c.geom2]])})
+                                 for s, it in self.held.items() if s != hand}, flush=True)
         # Hold the arm where it physically is, so nothing presses on the load.
         self.targets[self.aids[hand]] = self.d.qpos[self.joints[hand]]
         self.advance(0.1)
@@ -1871,6 +1939,60 @@ class HouseholdSkills(HouseSkills):
             self.place_object(body, hand, receptacle, target, self.receptacle_normal(receptacle, target))
 
         self.attempt(f"transfer {role} -> {receptacle}", candidates, run)
+
+    def pair_eligible(self, role_a, role_b, receptacle):
+        """Two one-hand objects from the same open support to the same open destination (two-object carry)."""
+        if receptacle in ENCLOSED or receptacle in self.bindings:
+            return False
+        if self.support_of(role_a) != self.support_of(role_b) or self.support_of(role_a) in self.bindings:
+            return False
+        items = [self.roles[r] for r in (role_a, role_b)]
+        if any(i["category"] == "pot" for i in items):
+            return False
+        # Bowls counter -> dining table go through the qualified set-table transfer when carried alone; through the
+        # generic place the YAM arm sagged 0.5-0.7 rad at the 0.58 m dock and dropped the bowl off the table edge
+        # (dinner service pair, r111, 2026-12-21). Never pair them.
+        if receptacle == "dining_table" and self.support_of(role_a) == "kitchen_counter" and any(i["category"] == "bowl" for i in items):
+            return False
+        keep = getattr(self, "next_hand", None)   # hand_candidates alternates the preferred hand; do not consume it
+        ok = all("both" not in self.hand_candidates(i)[0] for i in items)
+        if keep is not None:
+            self.next_hand = keep
+        return ok
+
+    def transfer_pair(self, role_a, role_b, receptacle):
+        """Pick one object per hand, drive once, place both (LinearBot pilot 2026-12-21, CES_LB_PAIR=1).
+
+        Sequential single-arm picks and releases through the qualified pick_object / place_object; the first
+        object stays stowed in its hand while the other hand picks and releases. Falls back to one object
+        at a time when no hand assignment works."""
+        source = self.support_of(role_a) or "kitchen_counter"
+        bodies = {r: self.roles[r]["body"] for r in (role_a, role_b)}
+        modes = {r: self.grasp_modes(self.roles[r], source, receptacle) for r in (role_a, role_b)}
+        self.grip_high = "basket" in str(receptacle) or "tray" in str(receptacle)
+
+        def run(first, second, mode_first, mode_second):
+            self.place_facing = True
+            for role, hand, mode in ((role_a, first, mode_first), (role_b, second, mode_second)):
+                body = bodies[role]
+                self.pick_object(body, hand, mode, self.receptacle_normal(source, self.xyz(body)), source, None, None)
+            for role, hand in ((role_a, first), (role_b, second)):
+                self.packing = role == role_a
+                target = self.place_target(role, receptacle)
+                self.place_object(bodies[role], hand, receptacle, target, self.receptacle_normal(receptacle, target))
+            self.packing = False
+
+        candidates = [dict(first=h1, second=h2, mode_first=m1, mode_second=m2)
+                      for h1, h2 in (("left", "right"), ("right", "left"))
+                      for m1 in modes[role_a][:2] for m2 in modes[role_b][:2]]
+        saved = self.checkpoint()
+        try:
+            self.attempt(f"transfer pair {role_a} + {role_b} -> {receptacle}", candidates, run)
+            return True
+        except RuntimeError as exc:
+            print(f"Pair carry failed for {role_a} + {role_b} ({exc}); one object at a time", flush=True)
+            self.restore(saved)
+            return False
 
     # ------------------------------------------------------ demo100: basket carry
     ROOM_OF = {"kitchen_counter": "kitchen", "dining_table": "dining"}
@@ -2226,6 +2348,7 @@ class HouseholdSkills(HouseSkills):
 
     def run(self):
         pending = None
+        paired_skip = 0   # pick + place steps already done by transfer_pair
         remap = {}
         # Open each container just before its first use rather than all at the
         # start: the plan's order is semantic, and an early opening changes how
@@ -2285,7 +2408,20 @@ class HouseholdSkills(HouseSkills):
             if skill == "navigate":
                 continue
             if skill == "pick":
+                if paired_skip:
+                    paired_skip -= 1
+                    continue
                 pending = args["target"]
+            elif skill == "place" and paired_skip:
+                paired_skip -= 1
+                continue
+            elif skill == "place" and os.environ.get("CES_LB_PAIR") == "1" and (
+                    nxt := [(k, a) for k, a in later if k != "navigate"][:2]) and len(nxt) == 2 \
+                    and nxt[0][0] == "pick" and nxt[1][0] == "place" and nxt[1][1]["receptacle"] == args["receptacle"] \
+                    and self.pair_eligible(pending, nxt[0][1]["target"], args["receptacle"]) \
+                    and self.transfer_pair(pending, nxt[0][1]["target"], args["receptacle"]):
+                # The next object also goes from the same support to here: both in one carry (pilot).
+                pending, paired_skip = None, 2
             elif skill == "place":
                 # Another item still goes in here: pack this one at the end of the row so the next fits
                 # (least-turning choice put the first bowl mid-shelf, leaving only an unreachable back spot).
@@ -2318,7 +2454,17 @@ class HouseholdSkills(HouseSkills):
                 self.back_off(0.0)
 
 
+def require_current_looks(episode):
+    """User 2026-12-21: run LinearBot only on scenes built with the realistic datagen looks; an old setup folder must
+    not be reused by mistake. CES_ALLOW_OLD_LOOKS=1 is the explicit opt-out (old-look debugging only)."""
+    cfg = read(Path(episode) / "config.json")
+    if (cfg.get("scene", {}).get("appearance") or {}).get("realistic") is None and os.environ.get("CES_ALLOW_OLD_LOOKS") != "1":
+        raise SystemExit(f"{episode} was built without the realistic looks (no scene.appearance.realistic); rebuild it "
+                         "from a current config (scripts/demo100_configs.py) or set CES_ALLOW_OLD_LOOKS=1")
+
+
 def run_household(episode, model, out, video, robot_dir):
+    require_current_looks(episode)
     for name in ("scene.xml", "room_doors.json", "room_graph.json", "adapter.json", "config.json",
                  "instruction.txt", "initial_snapshot.json", "oracle_plan.json"):
         shutil.copyfile(episode / name, out / name)

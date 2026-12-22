@@ -421,6 +421,13 @@ def main():
                and (not a.variant or c['variant'] == a.variant)]
     if not configs:
         p.error('No matching configurations')
+    # User 2026-12-21: realistic Blender looks are the only datagen look for demo100 scenes; an old config must not
+    # quietly build an old-look scene. CES_ALLOW_OLD_LOOKS=1 is the explicit opt-out (old-look debugging only).
+    old = [c.get('episode_id') for c in configs if c['task'] == 'demo100'
+           and (c.get('scene', {}).get('appearance') or {}).get('realistic') is None]
+    if old and os.environ.get('CES_ALLOW_OLD_LOOKS') != '1':
+        p.error(f'{len(old)} demo100 config(s) without scene.appearance.realistic (old look), e.g. {old[0]}; '
+                'regenerate them with scripts/demo100_configs.py (or set CES_ALLOW_OLD_LOOKS=1)')
     if a.people is not None and not a.resume:
         from cross_episode_sim.tasks.composites import create_task
         for c in configs:
