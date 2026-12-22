@@ -3,7 +3,7 @@ import os
 from pathlib import Path
 
 REPO_ID = "plnguyen2908/linearbot-assets"
-REVISION = "481438691cf98e8452cb7092176bc8904428641b"
+REVISION = "aa1440cfd4e2f389970158ed055d30cb74500733"  # v8: YAM arms + D405 (2026-12-21)
 
 
 def linearbot_asset_dir() -> Path:
