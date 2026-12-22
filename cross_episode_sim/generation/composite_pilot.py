@@ -68,6 +68,8 @@ def configurations():
     """35 independent episodes; variants 1/2 have identical scene specifications."""
     result = []
     for task, definition in TASKS.items():
+        if task == 'demo100':
+            continue   # spec-only task: its configs come from scripts/demo100_configs.py, not from these variants
         for i, variant in enumerate(VARIANTS):
             scene = dict(seed=7, kitchen_layout=1, kitchen_style=1, people=3,
                          object_counts=deepcopy(definition['objects']),
