@@ -224,6 +224,7 @@ def install_datagen(root):
         print(f'datagen bundle: {default} -> {target}', flush=True)
     elif default.resolve() != target.resolve():
         print(f'datagen bundle in {target}; {default} already exists and is used (set CES_DATAGEN_DIR to choose)', flush=True)
+    paths.DATAGEN_DIR = default.resolve()   # resolved at import, before the link existed
     # ${TOKEN} -> this machine's roots (paths.token_roots). Idempotent: localized files have no tokens left.
     roots = {token: str(path) for token, path in paths.token_roots().items()}
     roots['${CES_DATAGEN}'] = str(target.resolve())
