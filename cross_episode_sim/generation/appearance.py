@@ -201,14 +201,24 @@ def _skin(root, tag, prefab, center, size, yaw, floor_z=0.0, collide=False):
     Sp = np.array([S[0], S[2], S[1]])                     # prefab (Y-up) frame scale
     src = ET.parse(file).getroot(); base = Path(file).parent; assets = root.find('asset')
     rename = {}
+    # Identical textures/materials are shared between copies: a house with ~100 decor items otherwise went past
+    # MuJoCo's 999-material limit (5-room house, 2026-12-22: 1083 materials, the renderer refused the scene).
+    def sig(n):
+        return (n.tag, tuple(sorted((k, v) for k, v in n.attrib.items() if k != 'name')),
+                tuple(ET.tostring(c) for c in n))
+    have = {sig(n): n.get('name') for n in assets if n.tag in ('texture', 'material') and n.get('name')}
     for kind in ('texture', 'material'):
         for node in src.find('asset').findall(kind):
             new = deepcopy(node); new.attrib.pop('class', None)
-            rename[(kind, node.get('name'))] = f'{tag}_{node.get("name")}'; new.set('name', rename[(kind, node.get('name'))])
             if new.get('file'):
                 new.set('file', str((base / new.get('file')).absolute()))
             if kind == 'material' and new.get('texture'):
                 new.set('texture', rename[('texture', new.get('texture'))])
+            key = sig(new)
+            if key in have:
+                rename[(kind, node.get('name'))] = have[key]; continue
+            rename[(kind, node.get('name'))] = f'{tag}_{node.get("name")}'; new.set('name', rename[(kind, node.get('name'))])
+            have[key] = new.get('name')
             assets.append(new)
     meshes = {n.get('name'): n for n in src.find('asset').findall('mesh')}
     body = deepcopy(src.find('worldbody').find('body'))
@@ -935,6 +945,53 @@ DENSITY = 1.5      # user 2026-12-17 'a little denser': recipe counts x1.5 (one-
                    # still has to pass the door / task-approach / kitchen-front keep-clear and nav-connectivity checks
 
 
+# houses: caps per room type (seats never scale with DENSITY): a living room holds the shelving, a dining room one
+# sideboard + one shelf, a bedroom one dresser + one shelf; one bin per room
+HOUSE_CAP = dict(bookcase=3, credenza=1, dresser=1, plant=3, bin=1, floorlamp=2, hamper=1, armchair=1, storage=2, cart=1)
+HOUSE_KIND_CAP = dict(dining=dict(bookcase=1, plant=2, floorlamp=1), bedroom=dict(bookcase=1, plant=2),
+                      kitchen=dict(plant=1))
+SEAT_ZONE = 1.5      # houses: in front of a sofa / armchair stays free of wall storage (coffee table goes here)
+BED_ZONE = 0.7       # houses: along the bed's open sides and foot
+ISLAND_PATH_CLEAR = 0.80   # island footprints stay this far from a main-path centreline (robot radius 0.42 + 0.38)
+ARMCHAIR_MAX_W = 1.05      # house armchairs: the 1.4 m 'armchair' models read as sofas (user 2026-12-22)
+
+
+def _main_paths(free, points, step=0.1):
+    """Union of the shortest 8-connected grid paths through `free` between every pair of `points` (shapely)."""
+    from shapely import contains_xy
+    from shapely.geometry import LineString
+    from shapely.ops import unary_union
+    from scipy.sparse import csr_matrix
+    from scipy.sparse.csgraph import dijkstra
+    if free.is_empty or len(points) < 2:
+        return LineString()
+    x0, y0, x1, y1 = free.bounds
+    X, Y = np.meshgrid(np.arange(x0, x1 + step, step), np.arange(y0, y1 + step, step))
+    ok = contains_xy(free, X, Y)
+    idx = -np.ones(ok.shape, int); idx[ok] = np.arange(int(ok.sum()))
+    rows, cols, w = [], [], []
+    ys, xs = np.nonzero(ok)
+    for dy, dx, c in ((0, 1, 1.0), (1, 0, 1.0), (1, 1, 2 ** .5), (1, -1, 2 ** .5)):
+        ny, nx = ys + dy, xs + dx
+        v = (ny < ok.shape[0]) & (nx >= 0) & (nx < ok.shape[1])
+        v[v] = ok[ny[v], nx[v]]
+        rows.append(idx[ys[v], xs[v]]); cols.append(idx[ny[v], nx[v]]); w.append(np.full(int(v.sum()), c * step))
+    n = int(ok.sum()); G = csr_matrix((np.concatenate(w), (np.concatenate(rows), np.concatenate(cols))), shape=(n, n))
+    coords = np.c_[X[ok], Y[ok]]
+    src = sorted({int(np.argmin(((coords - [p.x, p.y]) ** 2).sum(1))) for p in points})
+    dist, pred = dijkstra(G, directed=False, indices=src, return_predecessors=True)
+    lines = []
+    for i, s in enumerate(src):
+        for t in src[i + 1:]:
+            if not np.isfinite(dist[i, t]):
+                continue
+            path = [t]
+            while path[-1] != s:
+                path.append(int(pred[i, path[-1]]))
+            lines.append(LineString(coords[path]))
+    return unary_union(lines) if lines else LineString()
+
+
 def _room_kind(room):
     p = room.get('program')
     if p:
@@ -946,17 +1003,20 @@ def _room_kind(room):
 # Recipes: (label, pool, count, how, decor-on-top pool). how: wall | corner | sofa_group | bed_sides.
 # count is for a ~30 m2 room and scales with floor area (0.7x - 1.8x).
 RECIPES = {
-    'living': [('tvstand', 'tvstand', 1, 'wall', 'television'), ('coffeetable', 'coffeetable', 1, 'sofa_group', None),
+    # houses (user 2026-12-23 'fix the logic of the whole house', SceneSmith ICML 2026 rules): every piece has a role
+    # relative to the room's anchor. TV on the wall the seats face; lamps beside a seat; seats only in groups
+    # (sofa / TV conversation group, bedroom reading nook); no ottomans against walls; storage along free walls
+    # outside the seats' / bed's use zones.
+    'living': [('tvstand', 'tvstand', 1, 'tv', 'television'), ('coffeetable', 'coffeetable', 1, 'sofa_group', None),
                ('shelf', 'bookcase', 2, 'wall', None), ('plant', 'plant', 2, 'corner', None),
-               ('sideboard', 'credenza', 1, 'wall', 'vase'), ('armchair', 'armchair', 1, 'corner', None),
-               ('lamp', 'floorlamp', 1, 'corner', None), ('ottoman', 'ottoman', 1, 'wall', None),
+               ('sideboard', 'credenza', 1, 'wall', 'vase'), ('lamp', 'floorlamp', 1, 'seat_side', None),
                ('bin', 'bin', 1, 'wall', None), ('clock', 'clock', 1, 'high', None)],
     'bedroom': [('nightstand', 'nightstand', 2, 'bed_sides', 'desklamp'), ('dresser', 'dresser', 1, 'wall', 'vase'),
-                ('shelf', 'bookcase', 1, 'wall', None), ('armchair', 'armchair', 1, 'corner', None),
-                ('lamp', 'floorlamp', 1, 'corner', None), ('plant', 'plant', 1, 'corner', None),
-                ('hamper', 'hamper', 1, 'corner', None), ('bin', 'bin', 1, 'wall', None), ('clock', 'clock', 1, 'high', None)],
+                ('shelf', 'bookcase', 1, 'wall', None), ('armchair', 'armchair', 1, 'reading', None),
+                ('plant', 'plant', 1, 'corner', None), ('hamper', 'hamper', 1, 'corner', None),
+                ('bin', 'bin', 1, 'wall', None), ('clock', 'clock', 1, 'high', None)],
     'dining': [('sideboard', 'credenza', 1, 'wall', 'vase'), ('shelf', 'bookcase', 1, 'wall', None),
-               ('cabinet', 'dresser', 1, 'wall', 'plantsmall'), ('plant', 'plant', 2, 'corner', None),
+               ('plant', 'plant', 2, 'corner', None),
                ('lamp', 'floorlamp', 1, 'corner', None), ('clock', 'clock', 1, 'high', None)],
     'kitchen': [('shelf', 'storage', 1, 'wall', None), ('cart', 'cart', 1, 'wall', None), ('bin', 'bin', 2, 'wall', None),
                 ('plant', 'plant', 1, 'corner', None), ('clock', 'clock', 1, 'high', None)],
@@ -1059,8 +1119,52 @@ def furnish_rooms(scene, seed):
             keep.append(foot_of(lo, hi).buffer(0.6))
     keep = unary_union(keep)
     tree = ET.parse(scene); root = tree.getroot()
-    report, rejected, boards = {}, {}, []
+    report, rejected, boards, placed = {}, {}, [], []
     targets = [Point(*c['center']) for c in doors]
+    house_rooms = {r['name'] for r in rooms if not r.get('program')}
+
+    def footprint(size, centre, yaw):
+        f = srot(sbox(-size[0] / 2, -size[1] / 2, size[0] / 2, size[1] / 2), yaw, use_radians=True)
+        return f.__class__(np.asarray(f.exterior.coords) + centre)
+
+    def frame(lo, hi, poly, axis=None):
+        """Axis-aligned piece against a wall: (centre, front, side, depth, width); back = side nearest the wall.
+        axis='short': the back is a long side (sofa); 'long': the back is a short side (bed headboard)."""
+        c = (lo[:2] + hi[:2]) / 2; ext = (hi - lo)[:2]
+        axes = [np.array([1., 0.]), np.array([0., 1.])]
+        if axis:
+            axes = [axes[int(ext[0] > ext[1]) if axis == 'short' else int(ext[0] <= ext[1])]]
+        backs = [(poly.exterior.distance(Point(*(c + ax * sg * (ext @ ax) / 2))), ax * sg)
+                 for ax in axes for sg in (1, -1)]
+        front = -min(backs, key=lambda b: b[0])[1]; side = np.array([-front[1], front[0]])
+        return c, front, side, float(abs(ext @ front)), float(abs(ext @ side))
+
+    # house anchors: seats (sofa first, then house armchairs) and the bed, with the zones they need to be used
+    seats, beds, zones = {}, {}, {}
+    for r in rooms:
+        room = r['name']
+        if room not in house_rooms:
+            continue
+        for k, (lo, hi) in sorted(furn.items(), key=lambda kv: ('sofa' not in kv[0], kv[0])):
+            if not k.startswith(f'furn_{room}_'):
+                continue
+            if re.search(r'sofa|armchair', k) and hi[2] > 0.3:
+                seats.setdefault(room, []).append((k,) + frame(lo, hi, polys[room], 'short' if 'sofa' in k else None))
+            elif k.startswith(f'furn_{room}_bed'):
+                beds[room] = frame(lo, hi, polys[room], 'long')
+        for k, c, f, sd, d, w in seats.get(room, []):
+            zd = SEAT_ZONE if 'sofa' in k else 0.9
+            zones.setdefault(room, []).append(footprint([zd, w], c + f * (d / 2 + zd / 2), np.arctan2(f[1], f[0])))
+            # nothing squeezed between a seat's back and the wall
+            zones[room].append(footprint([0.6, w], c - f * (d / 2 + 0.3), np.arctan2(f[1], f[0])))
+        if room in beds:   # front = away from the headboard wall: foot zone, and both long sides
+            c, f, sd, L, W = beds[room]
+            zones.setdefault(room, []).append(footprint([BED_ZONE, W], c + f * (L / 2 + BED_ZONE / 2), np.arctan2(f[1], f[0])))
+            # behind the headboard and the nightstands (bed stands off the wall in some houses): keep empty
+            zones[room].append(footprint([0.6, W + 1.4], c - f * (L / 2 + 0.3), np.arctan2(f[1], f[0])))
+            for sg in (1, -1):   # sides, leaving the head 0.6 m free for the nightstands
+                zones.setdefault(room, []).append(footprint([L - 0.6, BED_ZONE], c + f * 0.3 + sd * sg * (W / 2 + BED_ZONE / 2),
+                                                            np.arctan2(f[1], f[0])))
 
     def free_space(extra=()):
         return floor.buffer(-NAV_RADIUS).difference(unary_union([o.buffer(NAV_RADIUS) for o in occupied + list(extra)]))
@@ -1084,19 +1188,19 @@ def furnish_rooms(scene, seed):
     def note(room, label, why):
         rejected[(room, label, why)] = rejected.get((room, label, why), 0) + 1
 
-    def footprint(size, centre, yaw):
-        f = srot(sbox(-size[0] / 2, -size[1] / 2, size[0] / 2, size[1] / 2), yaw, use_radians=True)
-        return f.__class__(np.asarray(f.exterior.coords) + centre)
-
-    def pick(pool):
-        names = [n for n in FURNISH_POOLS.get(pool, ()) if _skinnable(n, collide=False)]
+    def pick(pool, fits=None):
+        if fits is None and pool == 'armchair':
+            fits = lambda s: s[0] <= ARMCHAIR_MAX_W and s[1] <= ARMCHAIR_MAX_W
+        names = [n for n in FURNISH_POOLS.get(pool, ()) if _skinnable(n, collide=False)
+                 and (fits is None or fits(_prefab_by_file(n)[2] - _prefab_by_file(n)[1]))]
         return names[int(rng.integers(len(names)))] if names else None
 
-    def place(room, label, name, centre, yaw, on=None, check=True):
+    def place(room, label, name, centre, yaw, on=None, check=True, avoid=()):
         _f, lo, hi = _prefab_by_file(name); size = hi - lo
         foot = footprint(size, centre, yaw)
         if on is None and check:
             why = ('outside' if not polys[room].buffer(-0.01).contains(foot) else 'keep' if foot.intersects(keep)
+                   else 'use_zone' if any(foot.intersects(z) for z in avoid)
                    else 'occupied' if any(foot.buffer(0.03).intersects(o) for o in occupied)
                    else 'board' if size[2] > 0.95 and any(foot.intersects(b) for b in boards) else None)
             if why is None and not connected([foot]):
@@ -1114,6 +1218,12 @@ def furnish_rooms(scene, seed):
             occupied.append(foot)
             if size[2] > 0.95:
                 tall_walls.append(foot)
+            placed.append(dict(room=room, tag=tag, label=label, centre=np.asarray(centre, float), yaw=float(yaw), size=size))
+        elif label.endswith('television'):   # a TV is solid and tall: own box, so windows/art keep clear of it
+            ET.SubElement(root.find('worldbody'), 'body', name=tag + '_col', pos=f'{centre[0]} {centre[1]} {on + size[2] / 2}',
+                          quat=f'{np.cos(yaw / 2)} 0 0 {np.sin(yaw / 2)}').append(ET.Element(
+                'geom', name=tag + '_col', type='box', size=f'{size[0] / 2} {size[1] / 2} {size[2] / 2}', group='0',
+                contype='1', conaffinity='1', rgba='0.5 0 0 1', mass='0', friction='0.9 0.9 0.001'))
         report.setdefault(room, []).append((label, name))
         return size
 
@@ -1141,7 +1251,7 @@ def furnish_rooms(scene, seed):
             return None
         _f, lo, hi = _prefab_by_file(name); size = hi - lo
         for c, yaw, n, w in wall_slots(room, size[1], size[0], corner)[:tries]:
-            if place(room, label, name, c, yaw) is not None:
+            if place(room, label, name, c, yaw, avoid=zones.get(room, ())) is not None:
                 return c, yaw, n, size
         return None
 
@@ -1179,8 +1289,14 @@ def furnish_rooms(scene, seed):
         scale = float(np.clip(polys[room].area / 30.0, 0.7, 1.8))
         steps = sorted(RECIPES.get(kind, ()), key=lambda st: STEP_ORDER.get(st[1], 5))   # big items first
         for label, pool, count, how, top in steps:
-            n_items = max(1, int(round(count * scale * DENSITY)))
-            n_items = min(n_items, STEP_CAP.get(pool, 9))
+            if room in house_rooms:   # seats and one-off pieces never scale; storage/plants by area, capped
+                n_items = count if how in ('tv', 'reading', 'seat_side', 'sofa_group', 'bed_sides') else \
+                    max(1, int(round(count * scale * DENSITY)))
+                n_items = min(n_items, STEP_CAP.get(pool, 9), HOUSE_CAP.get(pool, 9),
+                              HOUSE_KIND_CAP.get(kind, {}).get(pool, 9))
+            else:
+                n_items = max(1, int(round(count * scale * DENSITY)))
+                n_items = min(n_items, STEP_CAP.get(pool, 9))
             for i in range(n_items):
                 tag = f'{label}_{i}'
                 if how == 'board':
@@ -1191,15 +1307,75 @@ def furnish_rooms(scene, seed):
                     got = against_wall(room, tag, pool, corner=how == 'corner')
                     if got and top:
                         on_top(room, f'{tag}_{top}', top, got)
+                elif how == 'tv' and seats.get(room):
+                    # on the wall the main seat faces, as square-on and centred as the walls allow
+                    k, ac, f, sd, d, w = seats[room][0]
+                    name = pick(pool)
+                    if name is None:
+                        continue
+                    _f, lo, hi = _prefab_by_file(name); size = hi - lo
+                    # square-on walls first, then walls within ~45 degrees of the seat's view; nearest the seat axis
+                    slots = [sl for sl in wall_slots(room, size[1], size[0]) if sl[2] @ f < -0.7
+                             and (sl[0] - ac) @ f > d / 2 + 1.6]
+                    slots.sort(key=lambda sl: (sl[2] @ f > -0.9, abs((sl[0] - ac) @ sd)))
+                    got = None
+                    for c, yaw, n, _w in slots[:200]:
+                        if place(room, tag, name, c, yaw, avoid=zones.get(room, ())) is not None:
+                            got = (c, yaw, n, size); break
+                    if got is None:
+                        note(room, tag, 'no_wall_facing_seat'); continue
+                    if top:
+                        on_top(room, f'{tag}_{top}', top, got)
+                    # viewing line between the seat and the TV stays free of wall storage
+                    vd = float((got[0] - ac) @ f) - d / 2
+                    zones.setdefault(room, []).append(footprint([vd, min(w, 1.6)], ac + f * (d / 2 + vd / 2), np.arctan2(f[1], f[0])))
+                elif how == 'tv':   # no seats: any free wall; the middle group below then faces it
+                    got = against_wall(room, tag, pool)
+                    if got and top:
+                        on_top(room, f'{tag}_{top}', top, got)
+                elif how == 'seat_side':   # floor lamp at a free end of a seat, behind its arm; else a corner
+                    name = pick(pool); done = False
+                    if name is None:
+                        continue
+                    ls = _prefab_by_file(name); ls = ls[2] - ls[1]
+                    for k, ac, f, sd, d, w in seats.get(room, []):
+                        for sg in (-1, 1):
+                            c = ac + sd * sg * (w / 2 + 0.08 + ls[0] / 2) - f * (d / 2 - ls[1] / 2 - 0.05)
+                            if place(room, tag, name, c, float(np.arctan2(f[1], f[0]) + np.pi / 2)) is not None:
+                                done = True; break
+                        if done:
+                            break
+                    if not done:
+                        against_wall(room, tag, pool, corner=True)
+                elif how == 'reading':   # bedroom reading nook: armchair in a corner facing the room + floor lamp beside
+                    a_ = pick('armchair'); l_ = pick('floorlamp')
+                    if None in (a_, l_):
+                        continue
+                    asz = _prefab_by_file(a_); asz = asz[2] - asz[1]
+                    lsz = _prefab_by_file(l_); lsz = lsz[2] - lsz[1]
+                    if polys[room].area < 12:
+                        note(room, tag, 'room_small'); continue
+                    for c, yaw, n, w in wall_slots(room, asz[1], asz[0], corner=True)[:120]:
+                        u = np.array([np.cos(yaw), np.sin(yaw)]); ok = False
+                        for sg in (1, -1):
+                            lc = c + u * sg * (asz[0] / 2 + 0.06 + lsz[0] / 2) - n * (asz[1] / 2 - lsz[1] / 2)
+                            fa, fl = footprint(asz, c, yaw), footprint(lsz, lc, yaw)
+                            if all(polys[room].buffer(-0.01).contains(g) and not g.intersects(keep)
+                                   and not any(g.intersects(z) for z in zones.get(room, ()))
+                                   and not any(g.buffer(0.03).intersects(o) for o in occupied) for g in (fa, fl)) \
+                                    and connected([fa, fl]):
+                                place(room, tag, a_, c, yaw, check=False); place(room, f'{tag}_lamp', l_, lc, yaw, check=False)
+                                ok = True; break
+                        if ok:
+                            break
+                    else:
+                        note(room, tag, 'no_corner')
                 elif how == 'sofa_group':
                     sofa = next(((k, b) for k, b in furn.items() if k.startswith('furn_' + room) and 'sofa' in k), None)
                     if sofa:
-                        lo, hi = sofa[1]; sc = (lo[:2] + hi[:2]) / 2
-                        to_room = np.array(r['center']) - sc
-                        ax = np.array([1., 0.]) if (hi - lo)[0] < (hi - lo)[1] else np.array([0., 1.])
-                        front = ax * np.sign(to_room @ ax or 1.0)
-                        depth = float(abs(((hi - lo)[:2]) @ front)); yaw = float(np.arctan2(front[1], front[0]) + np.pi / 2)
-                        name = pick('coffeetable')
+                        lo, hi = sofa[1]; sc, front, _sd, depth, _w = frame(lo, hi, polys[room], 'short'); yaw = float(np.arctan2(front[1], front[0]) + np.pi / 2)
+                        swidth = float(abs((hi - lo)[:2] @ np.array([-front[1], front[0]])))
+                        name = pick('coffeetable', lambda s: s[0] <= swidth * 2 / 3)   # scale to the sofa (SceneSmith)
                         for gap in (0.40, 0.5, 0.6):
                             if name and place(room, 'coffeetable', name, sc + front * (depth / 2 + gap + 0.3), yaw) is not None:
                                 break
@@ -1231,9 +1407,247 @@ def furnish_rooms(scene, seed):
                                 _f, slo, shi = _prefab_by_file(name)
                                 on_top(room, f'nightstand_{sgn}_lamp', top, (c, yaw, -head, shi - slo))
                                 break
+    # houses only (rooms without a workplace program): small decor on the shelves and tops just placed
+    # ---- middle-of-room groups (houses only; user 2026-12-22 'populate the middle of the rooms so it won't interfere
+    # with the main path'). Main paths = shortest drivable paths between every pair of doorways and task-surface
+    # approach points; a corridor around them stays empty. Own random stream: the wall furniture above is unchanged.
+    irng = np.random.default_rng(seed + 37)
+    free_path = floor.buffer(-0.35).difference(unary_union([o.buffer(0.35) for o in occupied]))
+    corridor = _main_paths(free_path, targets).buffer(ISLAND_PATH_CLEAR)
+    report['islands'] = {}
+    # User 2026-12-23 (after the SceneSmith prompts, ICML 2026): nothing free-floating in the middle of a room. A
+    # middle group is built around the living room's anchor -- the sofa, else the TV stand -- as a conversation
+    # group: a coffee table in front of it and armchairs facing that table. Bedrooms may get a bench at the foot
+    # of the bed. Dining rooms keep only their table; kitchens stay free. Same main-path corridor and checks.
+
+    def isize(name):
+        _f, lo, hi = _prefab_by_file(name)
+        return hi - lo
+
+    def ipick(pool, fits=lambda s: True):
+        names = [n for n in FURNISH_POOLS.get(pool, ()) if _skinnable(n, collide=False) and fits(isize(n))]
+        return names[int(irng.integers(len(names)))] if names else None
+
+    def put(room, items, clear=0.15):
+        """Place a middle group [(label, prefab, centre, yaw)] all-or-nothing: every piece clear of the main paths,
+        keep zones and other furniture, and the group together must not cut a route."""
+        feet = [footprint(isize(name)[:2], c, y) for _l, name, c, y in items]
+        for (label, _n, _c, _y), foot in zip(items, feet):
+            why = ('outside' if not polys[room].buffer(-0.05).contains(foot) else 'path' if foot.intersects(corridor)
+                   else 'keep' if foot.intersects(keep)
+                   else 'occupied' if any(foot.intersects(o.buffer(clear)) for o in occupied) else None)
+            if why:
+                note(room, label, why); return False
+        if not connected(feet):
+            note(room, items[0][0], 'blocks_route'); return False
+        for label, name, c, y in items:
+            place(room, label, name, c, y, check=False)
+            report['islands'].setdefault(room, []).append([label, name])
+        return True
+
+    facing = lambda d: float(np.arctan2(d[1], d[0]) + np.pi / 2)       # yaw whose prefab front points along d
+    for r in rooms:
+        room = r['name']; kind = kinds[room]
+        if room not in house_rooms:
+            continue
+        mine = [p for p in placed if p['room'] == room]
+        if kind == 'living':
+            sofa = next(((k, b) for k, b in furn.items() if k.startswith('furn_' + room) and 'sofa' in k), None)
+            table = next((p for p in mine if p['label'] == 'coffeetable'), None)
+            if sofa:
+                lo, hi = sofa[1]; ac, front, side, adepth, _w = frame(lo, hi, polys[room], 'short')
+            else:
+                tv = next((p for p in mine if p['label'].startswith('tvstand')), None)
+                if tv is None:
+                    continue
+                ac = tv['centre']; front = np.array([np.cos(tv['yaw'] - np.pi / 2), np.sin(tv['yaw'] - np.pi / 2)])
+                side = np.array([-front[1], front[0]]); adepth = float(tv["size"][1])
+            chair_fits = lambda s: s[0] <= ARMCHAIR_MAX_W and s[1] <= ARMCHAIR_MAX_W
+            if sofa and table is not None:   # armchairs at the ends of the sofa's coffee table, facing it
+                tc, tsize = table['centre'], table['size']; tlen = float(max(tsize[0], tsize[1]))
+                for k, sgn in enumerate((1, -1)):
+                    a_ = ipick('armchair', chair_fits)
+                    if a_ is None:
+                        break
+                    d = isize(a_)[1]
+                    for g in (0.35, 0.5):
+                        if put(room, [(f'armchair_m{k}', a_, tc + side * sgn * (tlen / 2 + g + d / 2), facing(-side * sgn))]):
+                            break
+            elif not sofa and not seats.get(room):   # TV anchor, room with no seats at all: coffee table at viewing distance, armchair(s) behind it facing the TV
+                t = ipick('coffeetable', lambda s: s[0] <= 1.3)
+                a_ = ipick('armchair', chair_fits)
+                if None in (t, a_):
+                    continue
+                (tl, td), (w, d) = isize(t)[:2], isize(a_)[:2]
+                for g in (1.4, 1.6, 1.8):
+                    tc = ac + front * (adepth / 2 + g + td / 2); behind = tc + front * (td / 2 + 0.4 + d / 2)
+                    pair = [(f'armchair_m{k}', a_, behind + side * sgn * (w / 2 + 0.1), facing(-front))
+                            for k, sgn in enumerate((1, -1))]
+                    single = [('armchair_m0', a_, behind, facing(-front))]
+                    if any(put(room, [('coffeetable_m', t, tc, facing(front))] + chairs) for chairs in (pair, single)):
+                        break
+        elif kind == 'bedroom':   # a bench across the foot of the bed
+            bed = next(((k, b) for k, b in furn.items() if k.startswith(f'furn_{room}_bed')), None)
+            if bed is None:
+                continue
+            lo, hi = bed[1]; bc = (lo[:2] + hi[:2]) / 2; ext = (hi - lo)[:2]; poly = polys[room]
+            heads = [(poly.exterior.distance(Point(*(bc + ax * sgn * (ext @ ax) / 2))), ax * sgn)
+                     for ax in (np.array([1., 0.]), np.array([0., 1.])) for sgn in (1, -1)]
+            head = min(heads, key=lambda h: h[0])[1]; length = float(abs(ext @ head)); width = float(abs(ext @ head[::-1]))
+            b_ = ipick('ottoman', lambda s: 0.6 <= s[0] <= width - 0.2 and s[1] <= 0.6 and s[2] <= 0.5)
+            if b_ is not None:
+                put(room, [('bench_m', b_, bc - head * (length / 2 + 0.1 + isize(b_)[1] / 2), facing(-head))], clear=0.05)
+    report['decor'] = _dress_surfaces(root, [p for p in placed if p['room'] in house_rooms], seed)
     report['rejected'] = {'/'.join(k): v for k, v in rejected.items()}
     report['kinds'] = kinds
     tree.write(scene)
+    return report
+
+
+# ---------------------------------------------------------------- house shelf/top decor (visual only)
+# User 2026-12-22 ('add more to house', after comparing with SceneSmith's dense rooms): shelves, sideboards, dressers,
+# nightstands and coffee tables were bare. Fill the surfaces found by casting rays into the furniture's own mesh with
+# small THOR decor. No cups, bowls, boxes or baskets (task categories), visual only: the furniture's collision box
+# already covers them, so routes, docking and physics are unchanged.
+DRESS_POOLS = dict(
+    book=tuple(f'Book_{i}' for i in range(1, 31)),
+    # no flat vases (bright plastic look) and no figure statues (user-facing dataset)
+    vase=('Vase_Decorative_1', 'Vase_Medium_1', 'Vase_Medium_2', 'Vase_Medium_3', 'Vase_Medium_4', 'Vase_Medium_5',
+          'Vase_Open_1', 'Vase_Open_2', 'Vase_Tall_1', 'Vase_Tall_2', 'Vase_Tall_3'),
+    statue=('Dog_Statue_1', 'Dog_Statue_2', 'Dog_Statue_3', 'Dog_Statue_4'),
+    clock=tuple(f'Alarm_Clock_{i}' for i in range(10, 31)),
+    plantsmall=('Houseplant_10', 'Houseplant_13', 'Houseplant_15', 'Houseplant_19', 'Houseplant_24', 'Houseplant_25'),
+    tray=('Tabletop_Decor_1_1',),
+    tissue=('Tissue_Box_1',),
+)
+DRESS_MIX = dict(   # what goes on which furniture (relative weights)
+    # statues and the decor tray looked cartoonish in the baked renders (2026-12-22): not used
+    shelf=dict(book=6, vase=2, plantsmall=1),
+    top=dict(book=2, vase=2, plantsmall=1),
+    nightstand=dict(book=3, clock=3, tissue=1),
+    coffeetable=dict(book=3, vase=1),
+)
+DRESS_CAP = dict(shelf=(4, 10), top=(3, 3), nightstand=(2, 2), coffeetable=(3, 3))   # (items per surface, per furniture)
+DRESS_KIND = dict(shelf='shelf', tvstand='shelf', sideboard='top', cabinet='top', credenza='top', dresser='top',
+                  sidetable='top', nightstand='nightstand', coffeetable='coffeetable')
+
+
+def _dress_surfaces(root, placed, seed):
+    import mujoco
+    from shapely.geometry import Polygon
+    rng = np.random.default_rng(seed + 29)          # own stream: furniture placement is unchanged
+    world = root.find('worldbody'); meshes = {m.get('name'): m for m in root.find('asset').findall('mesh')}
+    tops = {b.get('name'): b for b in world.findall('body')}
+    pools = {k: [n for n in v if _skinnable(n, collide=False)] for k, v in DRESS_POOLS.items()}
+    report = {}
+    for it in placed:
+        dkind = DRESS_KIND.get(it['label'].split('_')[0]); mix = DRESS_MIX.get(dkind)
+        if mix is None:
+            continue
+        per_level, per_item = DRESS_CAP[dkind]
+        # the furniture (and anything already on it, e.g. a lamp) alone in a ray-cast model
+        mini = ET.Element('mujoco'); assets = ET.SubElement(mini, 'asset'); w = ET.SubElement(mini, 'worldbody'); used = set()
+        for n, b in tops.items():
+            if n == it['tag'] or (n.startswith(it['tag'] + '_') and not n.endswith('_col')):
+                bb = deepcopy(b)
+                for g in bb.iter('geom'):
+                    g.attrib.pop('material', None)
+                    if g.get('mesh'):
+                        used.add(g.get('mesh'))
+                w.append(bb)
+        for n in used:
+            assets.append(deepcopy(meshes[n]))
+        m = mujoco.MjModel.from_xml_string(ET.tostring(mini, encoding='unicode')); d = mujoco.MjData(m)
+        mujoco.mj_forward(m, d); gid = np.zeros(1, np.int32)
+
+        def ray(p, up=False, vec=None):
+            vec = np.array([0, 0, 1.0 if up else -1.0]) if vec is None else np.asarray(vec, float)
+            dist = mujoco.mj_ray(m, d, np.asarray(p, float), vec, None, 1, -1, gid)
+            return dist if dist >= 0 else None
+
+        def open_front(zl):
+            # a surface counts only if a camera in front of the furniture can see it: a horizontal ray just above
+            # it, from either long side, must get past the front (closed drawers and cabinet doors stop it)
+            best = 0.0
+            for sgn in (1, -1):
+                deep = []
+                for su in np.linspace(-.3, .3, 5) * size[0]:
+                    p0 = c + U * su + V * sgn * (size[1] / 2 + 0.3)
+                    dd = ray([*p0, zl + 0.03], vec=[*(-sgn * V), 0])
+                    deep.append(9.0 if dd is None else dd - 0.3)
+                best = max(best, float(np.median(deep)))
+            return best > 0.35 * size[1]
+
+        c, yaw, size = it['centre'], it['yaw'], it['size']
+        U = np.array([np.cos(yaw), np.sin(yaw)]); V = np.array([-np.sin(yaw), np.cos(yaw)])
+        levels = {}
+        for su in np.linspace(-.4, .4, 9) * size[0]:
+            for sv in np.linspace(-.3, .3, 4) * size[1]:
+                xy = c + U * su + V * sv; z = size[2] + 0.4
+                while z > 0.04:
+                    dd = ray([*xy, z])
+                    if dd is None:
+                        break
+                    zh = z - dd; up = ray([*xy, zh + 0.003], up=True)
+                    clear = 9.0 if up is None else up + 0.003
+                    if clear > 0.09:
+                        key = next((k for k in levels if abs(k - zh) < 0.015), round(zh, 3))
+                        levels.setdefault(key, []).append(clear)
+                    z = zh - 0.004
+        placed_here = []
+        count = 0
+        for zl, clears in sorted(levels.items(), key=lambda kv: -kv[0]):
+            if len(clears) < 6 or not open_front(zl):
+                continue                                    # a lamp top or a rail, or hidden inside a closed drawer
+            if count >= per_item or rng.random() < 0.2:
+                continue                                    # leave some shelves empty
+            hmax = min(float(np.median(clears)) - 0.03, 0.40 if zl < 1.5 else 0.30)
+            want = rng.uniform(0.3, 0.6) * size[0]; filled = 0.0; boxes = []; n_here = 0
+            for _ in range(30):
+                if filled >= want or n_here >= per_level or count >= per_item:
+                    break
+                kinds = list(mix); wts = np.array([mix[k] for k in kinds], float)
+                pool = kinds[int(rng.choice(len(kinds), p=wts / wts.sum()))]
+                if not pools[pool]:
+                    continue
+                stack = int(rng.integers(1, 4)) if pool == 'book' else 1
+                names = [pools[pool][int(rng.integers(len(pools[pool])))] for _ in range(stack)]
+                sizes = []
+                for n in names:
+                    _f, lo, hi = _prefab_by_file(n); sizes.append((hi - lo) * rng.uniform(0.9, 1.05))
+                order = np.argsort([-s[0] * s[1] for s in sizes]); names = [names[k] for k in order]; sizes = [sizes[k] for k in order]
+                s0 = sizes[0]; h = float(sum(s[2] for s in sizes)); turn = 0.0
+                if pool == 'book' and s0[1] > size[1] * 0.92 and s0[0] <= size[1] * 0.92:
+                    turn = np.pi / 2                        # a deep book lies sideways on a shallow shelf
+                ext = s0[::-1][1:] if turn else s0[:2]      # its (along, depth) extent on the furniture
+                if h > hmax or ext[1] > size[1] * 0.92 or ext[0] > size[0] * 0.9:
+                    continue
+                iyaw = yaw + turn + rng.uniform(-0.25, 0.25)
+                ok = None
+                for _t in range(15):
+                    pc = c + U * rng.uniform(-.5, .5) * max(0., size[0] - ext[0] - .05) \
+                           + V * rng.uniform(-.5, .5) * max(0., size[1] - ext[1] - .06)
+                    cu, sn = np.cos(iyaw), np.sin(iyaw)
+                    grid = [pc + np.array([cu * a - sn * b, sn * a + cu * b]) for a in (-s0[0] / 2, 0, s0[0] / 2) for b in (-s0[1] / 2, 0, s0[1] / 2)]
+                    poly = Polygon([grid[0], grid[2], grid[8], grid[6]])
+                    if any(poly.buffer(0.015).intersects(b) for b in boxes):
+                        continue
+                    good = True
+                    for p in grid:
+                        dn = ray([*p, zl + h + 0.02]); upd = ray([*p, zl + 0.003], up=True)
+                        if dn is None or abs((zl + h + 0.02 - dn) - zl) > 0.012 or (upd is not None and upd < h + 0.01):
+                            good = False; break
+                    if good:
+                        ok = (pc, poly); break
+                if ok is None:
+                    continue
+                pc, poly = ok; z = zl
+                for k, (n, s) in enumerate(zip(names, sizes)):
+                    _skin(root, f"{it['tag']}_d{len(placed_here)}_{k}", n, pc, s, iyaw + (rng.uniform(-.2, .2) if k else 0), floor_z=z + .001)
+                    z += s[2]
+                boxes.append(poly); filled += float(s0[0]) + 0.03; placed_here.append(names); n_here += 1; count += 1
+        if placed_here:
+            report[it['tag']] = placed_here
     return report
 
 # ---------------------------------------------------------------- demo100 v3 house seating/beds (visual only)

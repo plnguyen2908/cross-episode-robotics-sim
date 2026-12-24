@@ -124,7 +124,13 @@ class LinearBotSkillInterface:
     BASE_LIMITS = dict(linear_speed=0.25, yaw_speed=0.78, linear_acceleration=0.15, yaw_acceleration=0.5,
                        rail_speed=0.1)
 
+    # User 2026-12-23: simulation keeps the old v2 timing (no teleop caps) by default; the real robot sets its own
+    # velocity. CES_REAL_ROBOT_LIMITS=1 applies the teleop limits above.
+    REAL_LIMITS = os.environ.get("CES_REAL_ROBOT_LIMITS", "0") == "1"
+
     def limited_seconds(self, ids, start, end, seconds):
+        if not self.REAL_LIMITS:
+            return seconds
         L = self.BASE_LIMITS
         ids = [int(i) for i in np.atleast_1d(ids)]
         base = [int(i) for i in getattr(self, "base_ids", [])]

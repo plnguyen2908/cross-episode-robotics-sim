@@ -63,10 +63,13 @@ def configure(c):
     c.direct_carry_departure_experiment = True
     c.centered_carry_experiment = True
     c.adaptive_motion_settling = True
-    # demo100 v3: plan at a mean the TidyBot++ peak limits can follow (min-jerk peak = 1.875 x mean).
-    from .trajectory_budget import BASE_LIMITS
-    c.args.nav_speed = BASE_LIMITS['linear_speed']/1.875
-    c.args.turn_speed = BASE_LIMITS['yaw_speed']/1.875
+    from .trajectory_budget import BASE_LIMITS, REAL_ROBOT_LIMITS
+    if REAL_ROBOT_LIMITS:   # plan at a mean the TidyBot++ peak limits can follow (min-jerk peak = 1.875 x mean)
+        c.args.nav_speed = BASE_LIMITS['linear_speed']/1.875
+        c.args.turn_speed = BASE_LIMITS['yaw_speed']/1.875
+    else:                   # old simulation speeds (user 2026-12-23)
+        c.args.nav_speed = .8
+        c.args.turn_speed = 1.5
     c.args.motion_slowdown = .12
 
 
@@ -176,7 +179,9 @@ def navigation_segments(c, segments):
     # their bends a second time and invalidate the forward-tracking limits.
     scale=1. if fast(c) else factor(c,'navigation')
     result=[TimedSegment(s,s.duration/(1. if s.kind=='reverse' else scale)) for s in segments]
-    if True:  # demo100 v3: every route is retimed under the base limits
+    from .trajectory_budget import REAL_ROBOT_LIMITS
+    if (REAL_ROBOT_LIMITS or (fast(c) and getattr(c, '_atomic_motion_start', None) is not None)
+            or getattr(c, 'holding_loaf', False)):
         from .trajectory_budget import remaining_seconds, route_durations, NAVIGATION_LIMITS, FIXTURE_NAVIGATION_LIMITS
         budget = (remaining_seconds(c, reserve=max(1., .3*len(segments)))
                   if (fast(c) and getattr(c, '_atomic_motion_start', None) is not None)

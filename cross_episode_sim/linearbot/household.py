@@ -620,8 +620,9 @@ class HouseholdSkills(HouseSkills):
         rel = np.array([x, y]) - anchor[:2]
         seconds = abs(angle) / speed
         L, arc = self.BASE_LIMITS, abs(angle) * float(np.linalg.norm(rel))   # v3: teleop base limits, as in interpolate()
-        seconds = max(seconds, 1.5 * arc / L["linear_speed"], 1.5 * abs(angle) / L["yaw_speed"],
-                      np.sqrt(6 * arc / L["linear_acceleration"]), np.sqrt(6 * abs(angle) / L["yaw_acceleration"]))
+        if self.REAL_LIMITS:
+            seconds = max(seconds, 1.5 * arc / L["linear_speed"], 1.5 * abs(angle) / L["yaw_speed"],
+                          np.sqrt(6 * arc / L["linear_acceleration"]), np.sqrt(6 * abs(angle) / L["yaw_acceleration"]))
         n = max(2, int(seconds * 50))
         for k in range(1, n + 1):
             u = k / n

@@ -402,7 +402,10 @@ def apply_baked_visuals(spec, model, cache=None):
     # box overlays: one atlas (rarely two) for the whole scene
     boxes = [j for j in found if j['kind'] == 'box']
     images = {j['key']: np.asarray(Image.open(cache/f'{j["key"]}.png').convert('RGBA')) for j in boxes}
-    budget = MATERIAL_LIMIT - len(spec.materials)
+    # contact-shadow decals (one material each) are added after the bakes: keep room for them (2026-12-23: a
+    # furnished 5-room house went to 1079 materials and the renderer refused it)
+    shadows = len(_shadow_parts(model, scene)) if scene.light else 0
+    budget = MATERIAL_LIMIT - len(spec.materials) - shadows
     atlases = _pack(images) if images else []
     if len(atlases) > budget:
         atlases = []; skipped += len(boxes)
@@ -436,7 +439,8 @@ def apply_baked_visuals(spec, model, cache=None):
         applied['box'] += 1
     # mesh copies: shared material per (bake, original material)
     materials = {}
-    for j in (j for j in found if j['kind'] == 'mesh'):
+    # largest parts first: if the material limit is reached, what stays unbaked is small decor, not furniture
+    for j in sorted((j for j in found if j['kind'] == 'mesh'), key=lambda j: -float(model.geom_rbound[j['geom']])):
         g = j['geom']; sg = pairs[g]; mat = int(model.geom_matid[g]); key = j['key']
         mkey = (key, mat)
         if mkey not in materials:
@@ -504,18 +508,8 @@ def _contact_shadow(tris, cell=.01, pad=.18, h0=.18, a0=.9):
     return img[::-1], (lo + hi) / 2, (hi - lo) / 2   # image row 0 = +y edge
 
 
-def _apply_light_look(spec, model, scene):
-    """Live lights matched to the light bake, and soft contact shadows under floor-standing furniture."""
-    for light in spec.lights:
-        if light.name == 'v3_key':
-            light.ambient = np.asarray(light.ambient)/max(np.max(light.ambient), 1e-6)*LIGHT_AMBIENT
-        elif light.name.startswith('v3_ceiling_'):
-            light.diffuse = np.asarray(light.diffuse)/max(np.max(light.diffuse), 1e-6)*LIGHT_CEILING
-    for mt in spec.materials:
-        if mt.reflectance < .2:
-            mt.reflectance = 0
-    if any(mt.name.startswith(CONTACT_SHADOW) for mt in spec.materials):
-        return dict(decals=0)
+def _shadow_parts(model, scene):
+    """Triangles of each floor-standing piece that gets a contact-shadow decal, keyed by its top body name."""
     m, d = model, scene.d
 
     def top(b):
@@ -535,12 +529,28 @@ def _apply_light_look(spec, model, scene):
         v = m.mesh_vert[va:va+vn] @ d.geom_xmat[g].reshape(3, 3).T + d.geom_xpos[g]
         f = m.mesh_face[m.mesh_faceadr[i]:m.mesh_faceadr[i]+m.mesh_facenum[i]]
         tris.setdefault(n, []).append(v[f])
+    return {n: p for n, p in tris.items() if np.concatenate(p)[..., 2].min() <= .02}
+
+
+def _apply_light_look(spec, model, scene):
+    """Live lights matched to the light bake, and soft contact shadows under floor-standing furniture."""
+    for light in spec.lights:
+        if light.name == 'v3_key':
+            light.ambient = np.asarray(light.ambient)/max(np.max(light.ambient), 1e-6)*LIGHT_AMBIENT
+        elif light.name.startswith('v3_ceiling_'):
+            light.diffuse = np.asarray(light.diffuse)/max(np.max(light.diffuse), 1e-6)*LIGHT_CEILING
+    for mt in spec.materials:
+        if mt.reflectance < .2:
+            mt.reflectance = 0
+    if any(mt.name.startswith(CONTACT_SHADOW) for mt in spec.materials):
+        return dict(decals=0)
+    tris = _shadow_parts(model, scene)
     k = 0
     for n, parts in tris.items():
-        t = np.concatenate(parts)
-        if t[..., 2].min() > .02:                     # only things standing on the floor
-            continue
-        shadow = _contact_shadow(t)
+        if len(spec.materials) >= MATERIAL_LIMIT:   # never past the renderer's limit, whatever else was added
+            warnings.warn('Baked visuals: contact shadows stopped at the material limit', RuntimeWarning, stacklevel=2)
+            break
+        shadow = _contact_shadow(np.concatenate(parts))   # floor-standing pieces only (see _shadow_parts)
         if shadow is None:
             continue
         img, c, half = shadow

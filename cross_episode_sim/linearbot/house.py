@@ -184,7 +184,8 @@ class HouseSkills(LinearBotSkillInterface):
         # Carry payloads gently: pinch grasps slip under base acceleration. Empty, the teleop base limits apply
         # (interpolate() enforces their peak speed and acceleration).
         L = self.BASE_LIMITS
-        speed, turn = getattr(self, "carry_limits", (0.30, 0.45)) if self.held else (L["linear_speed"], L["yaw_speed"])
+        empty = (L["linear_speed"], L["yaw_speed"]) if self.REAL_LIMITS else (0.52, 0.75)   # v2 sim speed by default
+        speed, turn = getattr(self, "carry_limits", (0.30, 0.45)) if self.held else empty
         if os.environ.get("CES_DEBUG_DRIVE") and self.held:
             print("drive debug", dict(held=dict(self.held), speed=speed, turn=turn, length=round(float(length), 3),
                   frames={k: (v or {}).get("mode") for k, v in getattr(self, "grasp_frames", {}).items()}), flush=True)
