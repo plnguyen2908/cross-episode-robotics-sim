@@ -102,6 +102,18 @@ class RobotArmPlanner:
             return float(margin.detach()), jacobian.detach().cpu().numpy().reshape(-1)
         return float(margin.detach())
 
+    @staticmethod
+    def _library_call(call, *args, **kwargs):
+        """cuRobo can hit len(None) internally when one of its stages returns nothing; that is "no plan", so only
+        this candidate is rejected and not the whole pick (Art Supplies 1, 2026-12-25)."""
+        try:
+            return call(*args, **kwargs)
+        except TypeError as exc:
+            if 'NoneType' not in str(exc):
+                raise
+            print(f'cuRobo internal error treated as no plan: {exc}', flush=True)
+            return None
+
     def plan(self, positions, goal):
         state = JointState.from_position(
             torch.tensor([positions], device="cuda", dtype=torch.float32), joint_names=self.names
@@ -113,7 +125,7 @@ class RobotArmPlanner:
             name=frame,
         )
         target = GoalToolPose.from_poses({frame: pose}, ordered_tool_frames=[frame], num_goalset=1)
-        result = self.planner.plan_pose(target, state, max_attempts=5)
+        result = self._library_call(self.planner.plan_pose, target, state, max_attempts=5)
         if result is None or not result.success.any():
             status = getattr(result, "status", "no result")
             success = result.success.cpu().tolist() if result is not None else None
@@ -156,7 +168,7 @@ class RobotArmPlanner:
                 joint_names=self.names,
             )
 
-        result = self.planner.plan_cspace(state(target_positions), state(positions))
+        result = self._library_call(self.planner.plan_cspace, state(target_positions), state(positions))
         if result is None or not result.success.any():
             raise RuntimeError("cuRobo could not plan to the nearby joint solution")
         b, s = result.success.nonzero(as_tuple=True)

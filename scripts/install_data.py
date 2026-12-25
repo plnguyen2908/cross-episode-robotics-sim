@@ -24,11 +24,14 @@ TEXT_SUFFIXES = {".xml", ".json", ".txt", ".md", ".jsonl"}
 
 
 def install(source, destination):
-    if destination.exists() and any(destination.iterdir()):
-        raise SystemExit(f"{destination} is not empty; remove it or set CES_DATA_DIR elsewhere")
+    # Other installers link datagen/ and baked_visuals/ into the same folder; only refuse to overwrite the bundle's own.
+    entries = sorted(item.name for item in source.iterdir())
+    taken = [name for name in entries if (destination / name).exists() or (destination / name).is_symlink()]
+    if taken:
+        raise SystemExit(f"{destination} already has {', '.join(taken)}; move them away or set CES_DATA_DIR elsewhere")
     shutil.copytree(source, destination, dirs_exist_ok=True)
     count = 0
-    for path in destination.rglob("*"):
+    for path in (item for name in entries for item in [destination / name, *(destination / name).rglob("*")]):
         if path.is_file() and path.suffix in TEXT_SUFFIXES:
             text = path.read_text()
             if "${" in text:

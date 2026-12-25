@@ -12,6 +12,7 @@ import copy
 import json
 import os
 import shutil
+import time
 from pathlib import Path
 
 import mujoco as mj
@@ -116,6 +117,23 @@ class HouseholdSkills(HouseSkills):
                           "lift v", round(float(self.d.qvel[lift]), 3), "base v",
                           [round(float(self.d.joint(NS + "base_" + k).qvel[0]), 3) for k in ("x", "y", "theta")],
                           "fingers", [round(float(self.d.joint(NS + f"joint{j}_{SIDES[side]}").qpos[0]), 4) for j in (7, 8)], flush=True)
+            for side, item in self.held.items():
+                # What besides the fingertips presses on the held item, and how hard (printed when it changes).
+                root = self.m.body_rootid[self.m.body(item).id]
+                tips = {b for b in self.finger_bodies if SIDES[side] in self.m.body(b).name[-2:]}
+                press, f6 = {}, np.zeros(6)
+                for i, c in enumerate(self.d.contact):
+                    b1, b2 = int(self.m.geom_bodyid[c.geom1]), int(self.m.geom_bodyid[c.geom2])
+                    for g, one, two in ((c.geom1, b1, b2), (c.geom2, b2, b1)):
+                        if self.m.body_rootid[two] == root and self.m.body_rootid[one] != root and one not in tips:
+                            mj.mj_contactForce(self.m, self.d, i, f6)
+                            key = self.m.body(one).name + ":" + (self.m.geom(g).name or str(g))
+                            press[key] = round(press.get(key, 0) + float(np.linalg.norm(f6[:3])), 1)
+                press = {k: v for k, v in press.items() if v >= 0.3}
+                seen = getattr(self, "_grip_press", {})
+                if set(press) != seen.get(side, set()):
+                    self._grip_press = {**seen, side: set(press)}
+                    print("grip pressed", side, "t", round(float(self.d.time), 2), press, flush=True)
             if round(float(self.d.time) / 0.02) % 25 == 0:
                 for side, item in self.held.items():
                     fq = [round(float(self.d.joint(NS + f"joint{j}_{SIDES[side]}").qpos[0]), 4) for j in (7, 8)]
@@ -263,6 +281,358 @@ class HouseholdSkills(HouseSkills):
             return True
         return False
 
+    def load_hits_robot(self, hand, p, R, depth=0.002):
+        """Would the load in `hand`, or that hand's fingers, press on the robot's own body with the TCP at p?"""
+        q = self.solve(hand, np.asarray(p, float), R)   # the posture pose() will use, not another IK branch
+        if q is None or hand not in self.held:
+            return False
+        s = self.scratch
+        s.qpos[:] = self.d.qpos
+        s.qpos[self.joints[hand]] = q
+        self.carry_in_scratch(hand, s)
+        mj.mj_fwdPosition(self.m, s)
+        return self.presses_on_robot(hand, s, depth)
+
+    def presses_on_robot(self, hand, s, depth=0.002):
+        """Load of `hand` against the robot, or that hand against the rest of the robot, in state `s`.
+
+        v3 2026-12-25: in the closest carry pose the gripper was jammed on its own upper arm with 50-60 N. The wrist
+        stood 15 deg off, the meal box hung tilted and worked out of the jaws on the drive or when the arm sprang free."""
+        load = self.m.body_rootid[self.m.body(self.held[hand]).id] if hand in self.held else -1
+        body = self.robot_bodies - self.finger_bodies
+        own = {b for b in self.finger_bodies if self.m.body(b).name.endswith("_" + SIDES[hand])
+               or self.m.body(b).name == NS + hand + "_camera_d405"}
+        for c in s.contact:
+            b1, b2 = int(self.m.geom_bodyid[c.geom1]), int(self.m.geom_bodyid[c.geom2])
+            for one, two in ((b1, b2), (b2, b1)):
+                if one in body and ((self.m.body_rootid[two] == load and c.dist < -depth) or (two in own and c.dist < 0)):
+                    return True
+        return False
+
+    def load_meets_robot(self, hand, path, depth=0.002):
+        """Sweep the load in `hand` along joint waypoints (6 arm joints, optionally the lift): does the arm or the body
+        press on it? v3 2026-12-25: the folding arm squeezed meal boxes out of the jaws with 35-67 N."""
+        if hand not in self.held or hand not in self.grasp_frames:
+            return False
+        s = self.scratch
+        la = self.m.joint(NS + "lift_joint").qposadr[0]
+        prev = np.r_[self.d.qpos[self.joints[hand]], self.d.qpos[la]]
+        leaving = True   # a load already resting on the arm at the start may leave it; only a new press counts
+        for wp in [prev] + list(path):
+            wp = np.asarray(wp, float)
+            wp = wp if len(wp) == len(prev) else np.r_[wp, prev[-1]]
+            n = max(1, int(np.ceil(np.max(np.abs(wp - prev)) / 0.10)))
+            for k in range(1, n + 1):
+                q = prev + (wp - prev) * k / n
+                s.qpos[:] = self.d.qpos
+                s.qpos[self.joints[hand]] = q[:-1]
+                s.qpos[la] = q[-1]
+                self.carry_in_scratch(hand, s)
+                mj.mj_fwdPosition(self.m, s)
+                hit = self.presses_on_robot(hand, s, depth)
+                if hit and not leaving:
+                    return True
+                leaving &= hit
+            prev = wp
+        return leaving   # pressed all the way
+
+    def straight_path(self, hand, end, R, turn=True, start=None, R0=None, q0=None, lift_u=None):
+        """Joint waypoints along a straight hand line, each seeded from the previous one. turn=True spreads the wrist
+        turn over the path (every step limited to 0.5 rad); turn=False turns it on the first step. None if any
+        waypoint has no IK."""
+        start = self.tcp(hand).copy() if start is None else start
+        R0 = self.d.site_xmat[self.sites[hand]].reshape(3, 3).copy() if R0 is None else R0
+        q_prev = self.d.qpos[self.joints[hand]].copy() if q0 is None else q0
+        lift_u = lift_u or (lambda u: self.lift_value())
+        n = max(2, int(np.ceil(np.linalg.norm(end - start) / 0.03)))
+        slerp = Slerp([0.0, 1.0], Rotation.concatenate([Rotation.from_matrix(R0), Rotation.from_matrix(R)]))
+        out = []
+        for i in range(1, n + 1):
+            u = i / n
+            q = self.solve(hand, start + (end - start) * u, slerp(u).as_matrix() if turn else R, lift=lift_u(u),
+                           seed=q_prev, max_change=0.5 if turn or i > 1 else None)
+            if q is None:
+                return None
+            q_prev = q
+            out.append(np.r_[q, lift_u(u)])
+        return out
+
+    def load_clear_path(self, hand, end, R, lift_u=None):
+        """First hand path to (end, R) on which the arm does not press on the load: straight, or out in front first."""
+        here, Rh = self.tcp(hand).copy(), self.d.site_xmat[self.sites[hand]].reshape(3, 3).copy()
+        lift_u = lift_u or (lambda u: self.lift_value())
+        for turn in (True, False):
+            path = self.straight_path(hand, end, R, turn, lift_u=lift_u)
+            if path and not self.load_meets_robot(hand, path):
+                return path
+        away = np.r_[(end - here)[:2], 0.0]
+        far = float(np.linalg.norm(away))
+        for step in (0.06, 0.12, 0.18):
+            if step >= far:
+                break
+            first = self.straight_path(hand, here + away / far * step, Rh, True, lift_u=lambda u: lift_u(0))
+            if not first:
+                continue
+            for turn in (True, False):
+                rest = self.straight_path(hand, end, R, turn, start=here + away / far * step, R0=Rh, q0=first[-1][:-1], lift_u=lift_u)
+                if rest and not self.load_meets_robot(hand, first + rest):
+                    return first + rest
+        return None
+
+    def path_meets_scene(self, hand, path, start=None):
+        """Sweep arm, lift and held load along joint waypoints: what do they first run into (None when clear)?"""
+        s = self.scratch
+        la = self.m.joint(NS + "lift_joint").qposadr[0]
+        prev = np.r_[self.d.qpos[self.joints[hand]], self.d.qpos[la]] if start is None else start
+        for wp in path:
+            n = max(1, int(np.ceil(np.max(np.abs(wp - prev)) / 0.10)))
+            for k in range(1, n + 1):
+                q = prev + (wp - prev) * k / n
+                s.qpos[:] = self.d.qpos
+                s.qpos[self.joints[hand]] = q[:-1]
+                s.qpos[la] = q[-1]
+                self.carry_in_scratch(hand, s)
+                mj.mj_fwdPosition(self.m, s)
+                if self.collides(s):
+                    return self._last_collide
+            prev = wp
+        return None
+
+    def shelf_entry_path(self, hand, end, R):
+        """Hand path from the carry pose to the pose in front of a wall-cabinet shelf that the whole arm and its load
+        can follow: straight, at entry height first, or drawn back a little first. None when nothing is clear.
+
+        v3 2026-12-25: one unchecked joint move turned the elbow by 2 rad and the hand stopped 35 cm short
+        (Cookware Storage, Bakeware Storage)."""
+        here, Rh = self.tcp(hand).copy(), self.d.site_xmat[self.sites[hand]].reshape(3, 3).copy()
+        out = np.r_[(end - here)[:2], 0.0]
+        out /= max(np.linalg.norm(out), 1e-6)
+        up = np.r_[here[:2], end[2]]
+        for via in (None, up, up - 0.06 * out, up - 0.12 * out, up + [0, 0, 0.06], up - 0.06 * out + [0, 0, 0.06]):
+            first = []
+            if via is not None and np.linalg.norm(via - here) > 0.01:
+                first = self.straight_path(hand, via, Rh, True)
+                if not first:
+                    continue
+            for turn in (True, False):
+                rest = self.straight_path(hand, end, R, turn, start=here if not first else via, R0=Rh,
+                                          q0=first[-1][:-1] if first else None)
+                if not rest:
+                    hit = "no IK"
+                else:
+                    hit = self.path_meets_scene(hand, first + rest)
+                    if hit is None and self.load_meets_robot(hand, first + rest):
+                        hit = "load on robot"
+                if os.environ.get("CES_DEBUG_DIR"):
+                    print("shelf entry via", None if via is None else via.round(3).tolist(), "turn", turn, "hit", hit, flush=True)
+                if hit is None:
+                    return first + rest
+        return None
+
+    _own_gap = {}                       # (body, body) -> smallest allowed distance, only while joint_path plans
+
+    def arm_meets_own_robot(self, hand, s, depth=0.001):
+        """Contact between this arm and the rest of its own robot in state `s`: the pair's names, or None.
+
+        v3 2026-12-25: the arms ride on the lift, the navigation camera mount does not. Raised to shelf height in the
+        folded carry pose the forearm jammed under the mount with 200 N and the hand never reached the shelf."""
+        side = "_" + SIDES[hand]
+        camera = hand + "_camera"
+        name = lambda b: self.m.body(b).name.replace(NS, "")
+        arm = lambda n: (n.endswith(side) and not n.startswith(("arm_mount", "arm_base"))) or n.startswith(camera)
+        for c in s.contact:
+            b1, b2 = int(self.m.geom_bodyid[c.geom1]), int(self.m.geom_bodyid[c.geom2])
+            if b1 not in self.robot_bodies or b2 not in self.robot_bodies:
+                continue
+            if not c.dist < self._own_gap.get((min(b1, b2), max(b1, b2)), -depth):
+                continue
+            if b1 in self.finger_bodies and b2 in self.finger_bodies:
+                continue
+            if arm(name(b1)) or arm(name(b2)):
+                return name(b1), name(b2)
+        return None
+
+    def lift_jams(self, hand, lift):
+        """Would raising or lowering the lift to `lift`, the arm held as it is, press this arm on its own robot?"""
+        s, la = self.scratch, self.m.joint(NS + "lift_joint").qposadr[0]
+        now = float(self.d.qpos[la])
+        for u in np.linspace(0, 1, max(2, int(abs(lift - now) / 0.03) + 1)):
+            s.qpos[:] = self.d.qpos
+            s.qpos[la] = now + (lift - now) * u
+            mj.mj_fwdPosition(self.m, s)
+            hit = self.arm_meets_own_robot(hand, s)
+            if hit and u > 0:
+                return hit
+        return None
+
+    def arm_state_blocked(self, hand, q):
+        """What the arm, the hand or its load meets at joint values `q` (6 arm joints + lift); None when free."""
+        s = self.scratch
+        s.qpos[:] = self.d.qpos
+        s.qpos[self.joints[hand]] = q[:-1]
+        s.qpos[self.m.joint(NS + "lift_joint").qposadr[0]] = q[-1]
+        self.carry_in_scratch(hand, s)
+        mj.mj_fwdPosition(self.m, s)
+        if self.collides(s):
+            return self._last_collide
+        if hand in self.held and self.presses_on_robot(hand, s):
+            return "load on own robot"
+        return self.arm_meets_own_robot(hand, s)
+
+    def clear_posture(self, hand, p, R, lift, tries=5):
+        """Arm joints for the hand pose at this lift, clear of the scene, the load and the robot itself; else None."""
+        rng = np.random.default_rng(1)
+        lo, hi = self.m.jnt_range[self.m.actuator_trnid[self.aids[hand], 0]].T
+        blocked = None
+        for k in range(tries):
+            q = self.solve(hand, p, R, lift=lift, allow=frozenset(), seed=None if k == 0 else rng.uniform(lo, hi))
+            if q is not None:
+                blocked = self.arm_state_blocked(hand, np.r_[q, lift])
+                if blocked is None:
+                    return q
+        if os.environ.get("CES_DEBUG_DIR"):
+            print("no clear posture", hand, np.round(p, 3).tolist(), "lift", round(float(lift), 3), "last hit", blocked, flush=True)
+        return None
+
+    def joint_path(self, hand, goal, seconds=25.0):
+        """search_joint_path() keeping the arm off the parts of the robot that do not ride on the lift.
+
+        v3 2026-12-25: the folded arm rests on the lift column. Raised from there it was dragged up the column, wedged
+        between column and camera mount and stopped 33 cm short of the shelf (Cookware Storage 0, Return Batches 0).
+        So first move it off the column with the lift still, then plan with a gap all the way."""
+        fixed = [self.m.body(NS + n).id for n in ("lift_column", "nav_cam_mount")
+                 if mj.mj_name2id(self.m, mj.mjtObj.mjOBJ_BODY, NS + n) >= 0]
+        geoms = np.flatnonzero(np.isin(self.m.geom_bodyid, fixed))
+        saved = self.m.geom_margin[geoms].copy()
+        jid = self.m.actuator_trnid[self.aids[hand], 0]
+        lo, hi = self.m.jnt_range[jid, 0] + 1e-3, self.m.jnt_range[jid, 1] - 1e-3
+        here = np.r_[self.d.qpos[self.joints[hand]], self.d.qpos[self.m.joint(NS + "lift_joint").qposadr[0]]]
+        rng = np.random.default_rng(2)
+        try:
+            for gap in (0.015, 0.008):
+                self.m.geom_margin[geoms] = gap
+                self._own_gap = {tuple(sorted((f, b))): gap for f in fixed for b in self.robot_bodies}
+                if self.arm_state_blocked(hand, np.asarray(goal, float)):
+                    continue
+                off = here
+                if self.arm_state_blocked(hand, here):
+                    tries = (np.r_[np.clip(here[:6] + r * unit(rng.normal(size=6)), lo, hi), here[6]]
+                             for r in np.arange(0.05, 0.61, 0.05) for _ in range(25))
+                    off = next((q for q in tries if self.arm_state_blocked(hand, q) is None), None)
+                if off is None:
+                    continue
+                path = self.search_joint_path(hand, goal, seconds / 2, start=off)
+                if os.environ.get("CES_DEBUG_DIR"):
+                    print("path with gap", gap, "off the column by", np.round(off - here, 2).tolist(), "found" if path else "none", flush=True)
+                if path:
+                    return path if off is here else [off, *path]
+        finally:
+            self.m.geom_margin[geoms] = saved
+            self._own_gap = {}
+        return self.search_joint_path(hand, goal, seconds)
+
+    def search_joint_path(self, hand, goal, seconds=25.0, start=None):
+        """Bidirectional random-tree path in arm joints + lift from here to `goal` (7 values), every step checked for
+        the arm and its load against the scene and the robot. None when none is found in time.
+
+        v3 2026-12-25: from the folded carry pose no straight hand line reaches a wall-cabinet shelf (Cookware 0)."""
+        jid = self.m.actuator_trnid[self.aids[hand], 0]
+        la = self.m.joint(NS + "lift_joint")
+        if start is None:
+            start = np.r_[self.d.qpos[self.joints[hand]], self.d.qpos[la.qposadr[0]]]
+        lo = np.r_[self.m.jnt_range[jid, 0], self.lift_bounds()[0]] + 1e-3
+        hi = np.r_[self.m.jnt_range[jid, 1], self.lift_bounds()[1]] - 1e-3
+        lo[-1] = max(lo[-1], min(start[-1], goal[-1]) - 0.35)
+        start, goal = np.clip(start, lo, hi), np.clip(np.asarray(goal, float), lo, hi)
+        scale = np.r_[np.ones(6), 3.0]                    # 0.33 m of lift counts like 1 rad
+        rng, step, fine = np.random.default_rng(0), 0.35, 0.08
+        ends = self.arm_state_blocked(hand, start), self.arm_state_blocked(hand, goal)
+        if any(ends):
+            if os.environ.get("CES_DEBUG_DIR"):
+                print("joint path: start / goal blocked by", ends, flush=True)
+            return None
+
+        def free(a, b):
+            n = max(1, int(np.ceil(np.max(np.abs((b - a) * scale)) / fine)))
+            return all(self.arm_state_blocked(hand, a + (b - a) * k / n) is None for k in range(1, n + 1))
+
+        def grow(tree, target):
+            """Extend the tree towards `target` as far as it stays free; index of the last node and whether it arrived."""
+            i = int(np.argmin([np.linalg.norm((q - target) * scale) for q, _ in tree]))
+            while True:
+                q = tree[i][0]
+                far = np.linalg.norm((target - q) * scale)
+                new = target if far <= step else q + (target - q) * step / far
+                if not free(q, new):
+                    return i, False
+                tree.append((new, i))
+                i = len(tree) - 1
+                if far <= step:
+                    return i, True
+
+        def branch(tree, i):
+            out = []
+            while i >= 0:
+                out.append(tree[i][0])
+                i = tree[i][1]
+            return out
+
+        t0 = time.time()
+        a, b, swapped, path = [(start, -1)], [(goal, -1)], False, None
+        while time.time() - t0 < seconds:
+            sample = b[0][0] if rng.random() < 0.15 else rng.uniform(lo, hi)
+            i, _ = grow(a, sample)
+            j, met = grow(b, a[i][0])
+            if met:
+                path = branch(a, i)[::-1] + branch(b, j)[1:]
+                path = path[::-1] if swapped else path
+                break
+            a, b, swapped = b, a, not swapped
+        if os.environ.get("CES_DEBUG_DIR"):
+            print("joint path", hand, "found" if path else "not found", "nodes", len(a) + len(b),
+                  "in", round(time.time() - t0, 1), "s", flush=True)
+        if path is None:
+            return None
+        for _ in range(60):                                # shorten
+            if len(path) < 3:
+                break
+            i, j = sorted(rng.choice(len(path), 2, replace=False))
+            if j - i > 1 and free(path[i], path[j]):
+                path = path[:i + 1] + path[j:]
+        return path[1:]
+
+    def clear_way(self, hand, p, R):
+        """Go to the hand pose around the scene when the direct joint move pose() would make runs into it.
+
+        v3 2026-12-25: reaching for a box in front of the toaster oven, the hand hooked under the oven's door handle
+        and stopped 23 cm away (Equipment Storage 1, every try)."""
+        q = self.solve(hand, np.asarray(p, float), R)
+        if q is None:
+            return
+        lift = float(self.d.qpos[self.m.joint(NS + "lift_joint").qposadr[0]])
+        goal = np.r_[q, lift]
+        hit = self.path_meets_scene(hand, [goal])
+        if hit is None:
+            return
+        path = self.joint_path(hand, goal, seconds=10.0)
+        if os.environ.get("CES_DEBUG_DIR"):
+            print("direct reach meets", hit, "planned way", None if path is None else len(path), flush=True)
+        self.events[-1]["reach_planned_around"] = [str(h) for h in hit] if path else None
+        if path:
+            self.follow_path(hand, path)
+
+    def follow_path(self, hand, path):
+        ids = np.r_[self.aids[hand], self.m.actuator(NS + "lift_joint_act").id]
+        prev = self.targets[ids].copy()
+        top = 0.85 * self.joint_top_speed(self.aids[hand])
+        for wp in path:
+            seconds = max(float(np.max(np.abs(wp[:-1] - prev[:-1]) / top)), abs(wp[-1] - prev[-1]) / 0.18, 0.06)
+            steps = max(1, round(seconds * 50))
+            for k in range(1, steps + 1):
+                self.targets[ids] = prev + (wp - prev) * k / steps
+                self.step()
+            prev = wp
+
     def carry_in_scratch(self, hand, scratch):
         """Move a held object with the hand in the scratch state, from its grasp frame."""
         g = self.grasp_frames.get(hand)
@@ -338,12 +708,38 @@ class HouseholdSkills(HouseSkills):
             ids.append(self.aids[hand])
             qs.append(q)
         ids, qs = np.concatenate(ids), np.concatenate(qs)
-        self.interpolate(ids, qs, max(0.3, np.max(abs(self.targets[ids] - qs)) / speed))
-        for _ in range(120):
+        seconds = max(0.3, np.max(abs(self.targets[ids] - qs)) / speed)
+        self.interpolate(ids, qs, seconds)
+        # Wait for the arm to arrive; past 2.4 s only while it is still moving there (v3 2026-12-25: a hand judged
+        # mid-move, 35 cm short, was re-aimed out of reach; Cookware and Bakeware Storage).
+        dofs = np.concatenate([self.dofs[h] for h in targets])
+        for k in range(500):
             if max(np.linalg.norm(self.tcp(h) - np.asarray(p)) for h, (p, _) in targets.items()) < settle:
+                break
+            if k >= 120 and np.max(np.abs(self.d.qvel[dofs])) < 0.03:
                 break
             self.step()
             self.waits["arm_tracking"] = self.waits.get("arm_tracking", 0) + 0.02
+
+    def limited_seconds(self, ids, start, end, seconds):
+        """Every interpolated move: keep the joints of a loaded arm within what they can do (smoothstep peaks at 1.5 x
+        the mean speed), whatever duration the caller asked for."""
+        seconds = super().limited_seconds(ids, start, end, seconds)
+        ids = np.atleast_1d(np.asarray(ids, int))
+        for hand in self.held:
+            k = np.flatnonzero(np.isin(ids, self.aids[hand]))
+            if len(k):
+                move = np.abs(np.asarray(end, float)[k] - np.asarray(start, float)[k])
+                seconds = max(seconds, 1.5 * float(np.max(move / self.joint_top_speed(ids[k]))))
+        return seconds
+
+    def joint_top_speed(self, ids):
+        """Fastest steady speed (rad/s) each arm actuator can hold: force limit over joint damping.
+
+        v3 2026-12-25: 0.53 rad/s for joints 1-3 but only 0.196 rad/s for the wrist joints 4-6. Loaded paths sent at
+        0.6 rad/s left joint 4 up to 1 rad behind; the hand tipped 37 deg and the meal box swung out (Fridge Cleanup)."""
+        dofs = self.m.jnt_dofadr[self.m.actuator_trnid[ids, 0]]
+        return self.m.actuator_forcerange[ids, 1] / (self.m.dof_damping[dofs] - self.m.actuator_biasprm[ids, 2])
 
     def pose_exact(self, hand, p, R, speed=0.4, tolerance=0.006, tries=4, stop=None):
         """pose(), then re-aim by the measured TCP error: a loaded, stretched arm
@@ -394,6 +790,19 @@ class HouseholdSkills(HouseSkills):
         """Return empty arms to the travel posture."""
         ids = np.concatenate([self.aids[h] for h in hands if h not in self.held])
         if len(ids):
+            # Folded in, the arms jam under the fixed camera mount at shelf height: come down on the lift first.
+            s, la = self.scratch, self.m.joint(NS + "lift_joint").qposadr[0]
+            for lift in np.arange(self.lift_value(), self.lift_bounds()[0], -0.05):
+                s.qpos[:] = self.d.qpos
+                for h in hands:
+                    if h not in self.held:
+                        s.qpos[self.joints[h]] = 0
+                s.qpos[la] = lift
+                mj.mj_fwdPosition(self.m, s)
+                if not any(self.arm_meets_own_robot(h, s) for h in hands if h not in self.held):
+                    if lift < self.lift_value() - 0.01:
+                        self.set_lift(lift)
+                    break
             self.interpolate(ids, np.zeros(len(ids)), max(0.5, np.max(abs(self.targets[ids])) / 1.3))
 
     def back_off(self, distance=0.25):
@@ -435,7 +844,7 @@ class HouseholdSkills(HouseSkills):
         return frame(a, jaw)
 
     def plan_dock(self, hand, point, normal, poses, pitches=(0, 35, 60, 90), distances=(0.62, 0.55, 0.70, 0.78),
-                  allow=frozenset(), dzs=(0.0, 0.1, -0.1, 0.2), facing_first=False):
+                  allow=frozenset(), dzs=(0.0, 0.1, -0.1, 0.2), facing_first=False, side_offsets=(), check=None):
         """Search base poses facing `point` for clear floor and arm IK on every pose.
 
         poses(pitch, approach) gives [(position, rotation), ...] for a horizontal
@@ -447,18 +856,21 @@ class HouseholdSkills(HouseSkills):
         tried = found = 0
         debug_fail = {} if os.environ.get("CES_DEBUG_DIR") else None
         debug_example = {}
-        order = [(dist, ang, yaw_off) for dist in distances
+        order = [(dist, ang, yaw_off, 0.25) for dist in distances
                  for ang in (0, 20, -20, 40, -40, 60, -60, 75, -75, 90, -90) for yaw_off in (0, 15, -15, 30, -30)]
+        # side_offsets: also try the base this far to the side of the point instead of the usual 0.25 m
+        order += [(dist, ang, yaw_off, side) for side in side_offsets for dist in distances
+                  for ang in (0, 20, -20) for yaw_off in (0, 15, -15)]
         if facing_first:
             # demo100 v2 2026-12-14 (user): place with the base facing the spot. Every square-on pose (any distance or
             # approach angle) comes before a base turned 15-30 deg off the approach line, kept only as a last resort.
             order.sort(key=lambda t: t[2] != 0)
-        for dist, ang, yaw_off in order:
+        for dist, ang, yaw_off, side in order:
             out = rotz(np.radians(ang)) @ n
             f = rotz(np.radians(yaw_off)) @ -out
             yaw = float(np.arctan2(f[0], -f[1]))
             lateral = np.array([np.cos(yaw), np.sin(yaw)])
-            shift = {"right": 0.25, "left": -0.25, "both": 0.0}[hand]
+            shift = {"right": side, "left": -side, "both": 0.0}[hand]
             xy = point[:2] + dist * out[:2] + shift * lateral
             # demo100: near a counter corner or wall, slide the base along the surface (arm reaches sideways).
             xy = next((xy + slide * lateral for slide in (0.0, 0.15, -0.15, 0.3, -0.3)
@@ -491,6 +903,10 @@ class HouseholdSkills(HouseSkills):
                                                               lift=round(lift, 3), hand_in_base_xy=np.round(rel, 3).tolist(),
                                                               free_ik=free)
                             break
+                    if ok and check is not None and not check(candidate, xy, yaw, lift):
+                        if debug_fail is not None:
+                            debug_fail["check failed"] = debug_fail.get("check failed", 0) + 1
+                        ok = False
                     if ok:
                         if debug_fail is not None and found == 0 and (abs(ang) > 20 or yaw_off != 0):
                             print("dock not facing", hand, "angle", ang, "yaw_off", yaw_off, "facing failures",
@@ -520,6 +936,11 @@ class HouseholdSkills(HouseSkills):
             del self.last_outward
         if not self.held:
             self.tuck()
+            if self.lift_value() > 0.8:
+                # v3 2026-12-25: still raised from a wall-cabinet shelf, the top camera met the door frame and no route
+                # to the next room was found (Return Batches 0).
+                self.set_lift(0.5)
+                self.settle_lift(150)
         errors = []
         for n, plan in enumerate(plans):
             if n >= limit:
@@ -542,7 +963,11 @@ class HouseholdSkills(HouseSkills):
                 if clear > self.targets[lift]:
                     self.set_lift(clear)
             self.drive(*plan["xy"], plan["yaw"])
-            self.set_lift(plan["lift"])
+            hand = next(iter(self.held), None)
+            if plan.get("high_shelf") and hand and self.lift_jams(hand, plan["lift"]):
+                ev["lift_raised_with_arm"] = str(self.lift_jams(hand, plan["lift"]))   # place_object moves both together
+            else:
+                self.set_lift(plan["lift"])
             self.last_outward = plan["out"]
             return plan
         raise RuntimeError(f"No routable dock for {label}: {errors[-1] if errors else 'no candidates'}")
@@ -576,6 +1001,9 @@ class HouseholdSkills(HouseSkills):
         (pre, R), _ = plan["poses"]
         a = R[:, 2]
         self.targets[self.fingers[hand]] = OPEN
+        # v3 2026-12-25: beside an open drawer the direct move stopped 32 cm above its handle (Return Batches 0): plan
+        # the arm around the scene when the direct move hits something, as before a pick.
+        self.clear_way(hand, pre, R)
         self.pose({hand: (pre, R)})
         self.pose({hand: (c - 0.04 * a, R)}, speed=0.8)
         for extra in (depth, depth + 0.012, depth - 0.01):
@@ -695,11 +1123,35 @@ class HouseholdSkills(HouseSkills):
                 if q is not None:
                     choice = (xy, yaw, q)
                     break
+            if choice is None and geo["hinge"]:
+                # v3 2026-12-25: turning about the hinge (or standing still) can run out before the door is open:
+                # corner cabinets stopped at 0.6-0.9 of 1.57 rad with clear floor beside the base. Try small side
+                # steps with a part of the turn as well, nearest first, under the same floor and arm checks.
+                turn = (phi - done) * geo["axis"][2]
+                steps = [(r * np.array([np.cos(t), np.sin(t)]), r) for r in (0.03, 0.06, 0.09) for t in np.arange(8) * np.pi / 4]
+                for step, _ in steps:
+                    for dyaw in (turn, 0.0, 2 * turn, -turn):
+                        xy, yaw = np.array([x, y]) + step, a + dyaw
+                        if not self.base_clear(grid, xy, yaw) and not (0 < here < np.inf and overlap(xy, yaw) <= here):
+                            continue
+                        q = self.solve(hand, p_t, R_t, base=(*xy, yaw), seeds=2, max_change=0.6)
+                        if q is not None:
+                            choice = (xy, yaw, q)
+                            break
+                    if choice is not None:
+                        break
             if choice is None:
+                if os.environ.get("CES_DEBUG_DIR"):
+                    free = [self.base_clear(grid, geo["anchor"][:2] + rotz((phi - done) * geo["axis"][2] * f)[:2, :2] @ (np.array([x, y]) - geo["anchor"][:2]),
+                                            a + (phi - done) * geo["axis"][2] * f) for f in (1.0, 0.5, 0.0)] if geo["hinge"] else None
+                    print("follow stopped: no base pose at", round(phi, 3), "door", round(self.door_angle(b), 3), "clear 1/.5/0", free,
+                          "base", np.round([x, y, a], 3).tolist(), "touching", self.touching(), flush=True)
                 break
             self.interpolate(ids, np.r_[choice[0], choice[1], choice[2]], seconds)
             done = phi
             if grip and k % 4 == 0 and not self.fingers_touch(geo["body"], hand):
+                if os.environ.get("CES_DEBUG_DIR"):
+                    print("follow stopped: handle lost at", round(phi, 3), "door", round(self.door_angle(b), 3), "touching", self.touching(), flush=True)
                 break
         self.advance(0.3)
         return self.door_angle(b)
@@ -725,10 +1177,24 @@ class HouseholdSkills(HouseSkills):
         b = self.bindings[target]
         self.event("close_drawer", target=target, hand=hand)
         ev = self.events[-1]
-        geo = self.grasp_handle(target, hand, distances=(distance, 0.62, 0.55, 0.70, 0.78))
-        self.follow_handle(b, hand, 0.0)
-        q = self.door_angle(b)
-        self.release_handle(hand, geo["normal"])
+        try:
+            geo = self.grasp_handle(target, hand, distances=(distance, 0.62, 0.55, 0.70, 0.78))
+            self.follow_handle(b, hand, 0.0)
+            self.release_handle(hand, geo["normal"])
+        except RuntimeError as exc:
+            geo = self.fixture_geometry(b)
+            R = self.d.site_xmat[self.sites[hand]].reshape(3, 3).copy()
+            if "handle grasp missed" not in str(exc) or np.linalg.norm(self.tcp(hand) - geo["center"]) > 0.06:
+                raise
+            # v3 2026-12-25: the hand is at the handle but has no grip: push the bar home with closed fingertips, base
+            # driving, as close_door does (Return Batches 0).
+            ev["push_close_after"] = str(exc)[:120]
+            self.pose({hand: (self.tcp(hand) - 0.08 * R[:, 2], R)}, speed=0.8)
+            self.targets[self.fingers[hand]] = 0
+            self.advance(0.3)
+            self.pose({hand: (geo["center"] + 0.035 * geo["normal"], R)}, speed=0.5)
+            self.follow_handle(b, hand, 0.0, grip=False)
+            self.release_handle(hand, geo["normal"])
         q = self.door_angle(b)
         if abs(q) > 0.025:
             # The pull ran out of reach a few cm short and the drawer eased back open: push its front home
@@ -869,6 +1335,19 @@ class HouseholdSkills(HouseSkills):
             return (M @ offset)[:2], float(max(half[:2]))   # round: the box half-width is the radius
         return (M @ offset)[:2], float(np.max(np.linalg.norm((corners @ M.T)[:, :2], axis=1)))
 
+    def overlap_with(self, body, p, roots):
+        """Deepest overlap (m) of `body`, upright as the scene started it, with the listed bodies if released at p."""
+        s = self.scratch
+        s.qpos[:] = self.d.qpos
+        root = self.m.body_rootid[self.m.body(body).id]
+        a = self.m.jnt_qposadr[self.m.body_jntadr[root]]
+        s.qpos[a:a + 3] = np.asarray(p) + self.d.xpos[root] - self.xyz(body)
+        s.qpos[a + 3:a + 7] = self.m.qpos0[a + 3:a + 7]
+        mj.mj_fwdPosition(self.m, s)
+        pairs = ((self.m.body_rootid[self.m.geom_bodyid[c.geom1]], self.m.body_rootid[self.m.geom_bodyid[c.geom2]], c.dist)
+                 for c in s.contact)
+        return max([-d for r1, r2, d in pairs if (r1 == root and r2 in roots) or (r2 == root and r1 in roots)], default=0.0)
+
     def clear_slot(self, body, target, seat, tray=None, margin=0.01):
         """Release target nearest the planned one whose footprint clears every task item already resting on the
         same support, inside the tray walls and clear of the gripped end walls (in-place: the planner still checks
@@ -906,6 +1385,17 @@ class HouseholdSkills(HouseSkills):
                 cands = [c for c in cands if fits(c)]
                 if cands:
                     best = min(cands, key=lambda c: np.linalg.norm(c - target[:2]))
+            if best is None:
+                # v3 2026-12-25: as circles, a meal box and a bowl never fit side by side, and the push below stood the
+                # bowl against the end wall where the hand grips (Reading Return). Try the real shapes along the line
+                # between the grips; basket_tab_poses pinches beside the middle when the bowl is near the wall.
+                reach = float(abs(ex @ R[:, 0]) - self.m.geom(f"{tray}_side_x1").size[0] - r_me - 0.005)
+                line = [o[:2] + u * R[:2, 0] - off_me for u in np.arange(-max(reach, 0), max(reach, 0) + 1e-9, 0.005)]
+                scored = [(self.overlap_with(body, np.r_[c, target[2]], resting), float(np.linalg.norm(c + off_me - o[:2])), k)
+                          for k, c in enumerate(line)]
+                deep, _, k = min(scored, key=lambda t: (max(0.0, round(t[0] - 0.001, 3)), t[1]))
+                if deep < 0.006:
+                    best = line[k]
         if best is None:
             # No walls known (or nothing fits inside them): push straight away from each item it overlaps.
             best = target[:2].copy()
@@ -973,6 +1463,14 @@ class HouseholdSkills(HouseSkills):
                         spots.append((depth + 0.01 * k, xy))
             if not spots:
                 raise RuntimeError(f"No free spot left in {receptacle}")
+            if getattr(self, "packing", False):
+                front_xy = front[:2]
+                # v3 2026-12-25: another item still goes in here, so offer only spots that leave room for it. The easiest
+                # one was mid-shelf and left the second bowl no place at all (Cookware Storage 0).
+                # The next one goes in the front row too: a place left behind the first bowl is out of the arm's reach.
+                front = [u[1] for u in spots if (front_xy - u[1]) @ n[:2] < radius + 0.05]
+                roomy = [t for t in spots if any(np.linalg.norm(t[1] - q) > 2 * radius + 0.015 for q in front)]
+                spots = roomy or spots
             z = self.shelf_top(b["floor_geom"]) + half[2] - offset[2] + 0.004
             ordered = [np.r_[xy, z] for _, xy in sorted(spots, key=lambda t: t[0])]
             # Spots the dock search may fall back to when the first has no clear floor.
@@ -1161,7 +1659,9 @@ class HouseholdSkills(HouseSkills):
         if category in ("cup", "mug") and context not in ENCLOSED:
             # v8 2026-12-21: on the YAM the rim grip dropped 4 of 4 cups it lifted (v8skills game_reset/kit_sorting);
             # the top one-wall pinch held every cup. Top first, rim kept as the fallback. Bowls keep rim first.
-            return ("top", "rim")
+            # v3 2026-12-25: a cup deep in an open drawer is out of wrist-down reach (Classroom Reset 1, Office
+            # Deliveries 1); reach over the drawer front with the hand tilted forward before trying the rim grip.
+            return ("top", "angled", "rim") if context in self.bindings else ("top", "rim")
         if category in self.ROUND:
             return ("rim", "top") if context not in ENCLOSED else ("top", "angled")
         if category == "snack_box":
@@ -1190,7 +1690,20 @@ class HouseholdSkills(HouseSkills):
                 jaw = -jaw
             return frame(a, jaw)
         # Rim and wall pinches straddle the near wall: jaws along the approach line.
-        return frame(a, approach)
+        return frame(a, -self.near_wall(body, approach) if body is not None else approach)
+
+    def near_wall(self, body, approach):
+        """Outward horizontal direction to pinch the near side at: straight back along the approach, but for a meal
+        box the normal of its nearest flat wall.
+
+        v3 2026-12-25: with the box turned, the pinch took a corner diagonally (6.2 cm from the centre instead of 4.7)
+        and the box squeezed out of the jaws within 38 s of driving (Family Dinner)."""
+        out = -np.asarray(approach, float)
+        if self.by_body[body]["category"] != "food_container":
+            return out
+        M = self.d.body(body).xmat.reshape(3, 3)
+        walls = [unit(np.r_[(s * M[:, k])[:2], 0.0]) for k in (0, 1) for s in (1, -1)]
+        return max(walls, key=lambda w: float(w @ out))
 
     def grasp_point(self, body, mode, approach, hand="right", pinch=None):
         """TCP position for a grasp: near rim/wall for top and angled, centre for side."""
@@ -1213,7 +1726,7 @@ class HouseholdSkills(HouseSkills):
             jaw = unit(np.cross(UP, approach))
             side = -1.0 if hand == "right" else 1.0
             return np.r_[c[:2] + side * (half[0] - 0.005) * jaw[:2], top - (0.026 if pinch is None else pinch)]
-        d = M.T @ -approach
+        d = M.T @ self.near_wall(body, approach)
         category = self.by_body[body]["category"]
         if category in self.ROUND:
             phi = np.arctan2(d[1], d[0])
@@ -1224,7 +1737,8 @@ class HouseholdSkills(HouseSkills):
         rim = c + M @ (edge - 0.012 * unit(edge + [1e-9, 0, 0]))
         # v8 2026-12-21 (user: a 1.6 cm rim pinch may slip on a real, slippery cup): both fingers still on the one
         # near wall, but clamp 3.5 cm of it (at most 40% of the object's height) for cups, mugs and bowls.
-        depth = min(0.035, 0.8 * half[2]) if category in ("cup", "mug", "bowl") and not getattr(self, "_shallow_pinch", False) else 0.016
+        # v3 2026-12-25: meal boxes too. At 1.6 cm the box crept out of the pinch within ~30 s of holding (six v3 demos).
+        depth = min(0.035, 0.8 * half[2]) if category in ("cup", "mug", "bowl", "food_container") and not getattr(self, "_shallow_pinch", False) else 0.016
         return np.r_[rim[:2], top - depth]
 
     def debug_touch(self, body, start, label):
@@ -1334,25 +1848,30 @@ class HouseholdSkills(HouseSkills):
             lift = p + [0, 0, 0.03 if enclosed else 0.10]
             out = [(lift + 0.30 * -approach, R)] if enclosed else []
             pre = p + [0, 0, 0.08] if mode == "tangent" else p - 0.10 * a
-            return [(pre, R), (p, R), (lift, R), *out]
+            # v3 2026-12-25: also check the way down. Start and end were clear, but between them the wrist camera came
+            # down on a toaster oven's door handle (Equipment Storage 1).
+            way = [] if enclosed or mode != "center" else [(pre + (p - pre) * u, R) for u in (0.33, 0.67)]
+            return [(pre, R), (p, R), (lift, R), *out, *way]
 
         depth = self.interior_depth(context, self.xyz(body), normal)
         own = frozenset({self.m.body_rootid[self.m.body(body).id]})
         def dock():
             return self.go_dock(self.plan_dock(hand, self.xyz(body), normal, poses,
                                                pitches=self.mode_pitches(mode) if pitch is None else (pitch,),
-                                               distances=tuple(depth + d for d in (0.50, 0.42, 0.58, 0.66)), allow=own), body)
+                                               distances=tuple(depth + d for d in (0.50, 0.42, 0.58, 0.66)), allow=own,
+                                               side_offsets=(0.10, 0.40) if context in self.bindings else ()), body)
         # v8 2026-12-21: deep rim pinch first; a cup low in a drawer is out of reach 2 cm deeper (house cup, r88),
         # so fall back to the old 1.6 cm pinch there.
         self._shallow_pinch = False
         try:
             plan = dock()
         except RuntimeError:
-            if mode != "top" or self.by_body[body]["category"] not in ("cup", "mug", "bowl"):
+            if mode != "top" or self.by_body[body]["category"] not in ("cup", "mug", "bowl", "food_container"):
                 raise
             self._shallow_pinch = True
             plan = dock()
         (pre, R), (p, _), (lift, _), *out = plan["poses"]
+        out = out if enclosed else []   # the rest are descent poses, only there for the dock check
         self.event("pick", item=body, hand=hand, grasp=mode, pitch_deg=plan["pitch"])
         ev = self.events[-1]
         start = self.xyz(body)
@@ -1370,7 +1889,25 @@ class HouseholdSkills(HouseSkills):
                 self.advance(0.3)
                 self.pose_exact(hand, q + (pre - p), R, speed=0.6)
             else:
+                self.clear_way(hand, pre, R)
                 self.pose_exact(hand, pre, R, speed=0.8)
+                miss = float(np.linalg.norm(self.tcp(hand) - pre))
+                if miss > 0.012 and mode in ("center", "top"):
+                    # v3 2026-12-25: the wrist joints turn slower than the rest of the arm, so on the way in the hand
+                    # hangs differently from the plan; the wrist camera hooked a toaster oven's door handle and the
+                    # hand stayed there (Equipment Storage 1). Go up, let the arm arrive, come straight down.
+                    ev["pregrasp_missed_m"] = round(miss, 3)
+                    for up in (0.18, 0.12, 0.07):
+                        if self.solve(hand, pre + [0, 0, up], R) is None:
+                            continue
+                        here, Rh = self.tcp(hand) + [0, 0, up], self.d.site_xmat[self.sites[hand]].reshape(3, 3).copy()
+                        if self.solve(hand, here, Rh) is not None:
+                            self.pose({hand: (here, Rh)}, speed=0.6)
+                        self.pose_exact(hand, pre + [0, 0, up], R, speed=0.6, tries=2)
+                        self.pose_exact(hand, pre, R, speed=0.5)
+                        break
+                    if os.environ.get("CES_DEBUG_DIR"):
+                        print("pre-grasp missed by", round(miss, 3), "after going up", round(float(np.linalg.norm(self.tcp(hand) - pre)), 3), flush=True)
             if os.environ.get("CES_DEBUG_DIR"):
                 self.debug_touch(body, start, "at pre-grasp")
             # Straight descent in short steps (a single joint-space move swung the hand 6 cm out onto the
@@ -1447,6 +1984,8 @@ class HouseholdSkills(HouseSkills):
             z = z0 + dz if dz is not None else lift + 0.60 + rise
             p = np.array([x, y, z]) + reach * forward + lateral
             if self.solve(hand, p, R, seeds=6) is not None:
+                if dz is not None and self.load_hits_robot(hand, p, R):
+                    continue   # v3 2026-12-25: rubbing on the robot's own body worked a meal box loose on a long drive
                 self.pose({hand: (p, R)}, speed=0.6)
                 self.verify_held()
                 if self.events:
@@ -1472,6 +2011,31 @@ class HouseholdSkills(HouseSkills):
             self.verify_held()
         except RuntimeError as exc:
             raise RuntimeError(f"{exc} (at {stage}; touching {self.touching()})") from None
+
+    def body_points(self, body):
+        """Vertices of the object's collision meshes, in the frame of the named body."""
+        b = self.m.body(body).id
+        root, pts = self.m.body_rootid[b], []
+        for g in range(self.m.ngeom):
+            if (self.m.body_rootid[self.m.geom_bodyid[g]] == root and self.m.geom_contype[g]
+                    and self.m.geom_type[g] == mj.mjtGeom.mjGEOM_MESH):
+                k = self.m.geom_dataid[g]
+                v = self.m.mesh_vert[self.m.mesh_vertadr[k]:self.m.mesh_vertadr[k] + self.m.mesh_vertnum[k]]
+                pts.append((v @ self.d.geom_xmat[g].reshape(3, 3).T + self.d.geom_xpos[g] - self.d.xpos[b]) @ self.d.xmat[b].reshape(3, 3))
+        return np.concatenate(pts)
+
+    def tipped_release(self, hand, body, R, target):
+        """Hand positions (wrist at R) with the tipped load just touching the shelf, and with it lying level there."""
+        from scipy.spatial.transform import Rotation
+        g = self.grasp_frames[hand]
+        Rt = R @ g["wrist_in_object"].T                       # load orientation with the wrist at R
+        axis = np.cross(Rt[:, 2], UP)
+        tilt = float(np.arctan2(np.linalg.norm(axis), Rt[2, 2]))
+        level = (Rotation.from_rotvec(unit(axis) * tilt).as_matrix() if tilt > 1e-3 else np.eye(3)) @ Rt
+        v = self.body_points(body)
+        edge = v[int(np.argmin((v @ Rt.T)[:, 2]))]            # first point to touch the shelf
+        pivot = np.asarray(target, float) + level @ edge
+        return tuple(pivot - Q @ edge + Q @ g["tcp_in_object"] + [0, 0, 0.004] for Q in (Rt, level))
 
     def release_frame(self, hand, approach):
         """Wrist pose that keeps the grasp, for an upright object yawed to suit the approach."""
@@ -1526,12 +2090,26 @@ class HouseholdSkills(HouseSkills):
             rim = max(float(top(int(b), lambda g, r: self.m.body_rootid[g] == self.m.body_rootid[r]).max())
                       for b in self.scorer.supports.get(receptacle, ()))
 
+        tipped = (enclosed and not drawer and float(target[2]) > 1.5 and self.grasp_frames[hand]["mode"] == "angled"
+                  and self.grasp_frames[hand]["pitch"] >= 60)
+
         def poses(pitch, approach, target):
+            if tipped:
+                R = self.mode_frame("angled", pitch, approach)
+                touch, flat = self.tipped_release(hand, body, R, target)
+                return [(touch + [0, 0, 0.03] - 0.30 * approach, R), (touch + [0, 0, 0.02], R), (touch, R),
+                        (flat + [0, 0, 0.012], R), (flat - 0.06 * R[:, 2] - 0.26 * approach, R)]
             R, tcp_off = self.release_frame(hand, approach)
             at = target + tcp_off + [0, 0, 0.008]
             entry = at + [0, 0, 0.03] + (0.30 * -approach if enclosed else 0)
             exit_ = at + 0.26 * -approach + [0, 0, 0.012] if enclosed else at + [0, 0, 0.10]
-            if enclosed and pitch >= 20:
+            # v3 2026-12-25: a tilted rim pinch still goes onto a wall-cabinet shelf level: backing out along the wrist
+            # axis put the first waypoint 15 cm above the shelf, out of the arm's reach (Cookware/Bakeware Storage).
+            high_shelf = not drawer and at[2] > 1.5
+            if enclosed and pitch >= 20 and high_shelf and self.grasp_frames[hand]["mode"] == "angled":
+                # Near-wall pinch: draw the inner finger out along the wrist axis, then leave level.
+                exit_ = at - 0.06 * R[:, 2] + 0.26 * -approach
+            elif enclosed and pitch >= 20 and (drawer or self.grasp_frames[hand]["mode"] != "tangent"):
                 # Tilted wrist: travel in and out along the wrist axis.
                 ax = R[:, 2]
                 entry = at - 0.14 * ax + [0, 0, 0.01]
@@ -1580,6 +2158,26 @@ class HouseholdSkills(HouseSkills):
                 self.set_lift(self.lift_value() + need)
                 self.verify_held()
 
+        high_shelf_place = enclosed and not drawer and float(targets[0][2]) > 1.5
+
+        def shelf_entry_clear(candidate, xy, yaw, lift):
+            """At this dock, is there an arm posture in front of the shelf clear of the scene and of the robot itself?"""
+            # v3 2026-12-25: and does every pose still have IK when the base stops 1.5 cm off? At the edge of the arm's
+            # reach the second bowl had none from where the robot really stopped (Cookware Storage 0).
+            for dx, dy in ((0.015, 0.0), (-0.015, 0.0), (0.0, 0.015), (0.0, -0.015)):
+                if any(self.solve(hand, p, R, lift=lift, base=(xy[0] + dx, xy[1] + dy, yaw), seeds=4, allow=seat) is None
+                       for p, R in candidate):
+                    return False
+            ix = [self.m.joint(NS + "base_" + k).qposadr[0] for k in ("x", "y", "theta")]
+            before = self.d.qpos[ix].copy()
+            try:
+                self.d.qpos[ix] = [*xy, yaw]
+                mj.mj_kinematics(self.m, self.d)
+                return self.clear_posture(hand, *candidate[0], lift) is not None
+            finally:
+                self.d.qpos[ix] = before
+                mj.mj_forward(self.m, self.d)
+
         def plans():
             # First feasible dock for every spot, easiest first: facing the
             # receptacle squarely needs the least turning with the load.
@@ -1587,7 +2185,7 @@ class HouseholdSkills(HouseSkills):
             for spot in targets:
                 depth = self.interior_depth(receptacle, spot, normal)
                 gen = self.plan_dock(hand, spot, normal, lambda p, a, spot=spot: poses(p, a, spot),
-                                     pitches=(g["pitch"],), allow=seat, facing_first=getattr(self, "place_facing", True),
+                                     pitches=(45, 38, 30) if tipped else (g["pitch"],), allow=seat, facing_first=getattr(self, "place_facing", True),
                                      # A low torso rested the elbow on a basket rim and lifted the basket on the way
                                      # out (demo100 Cooler Refill 0, 2026-12-13): try higher lifts first there.
                                      # Only for long hanging loads: with a short meal box the high torso released it on the
@@ -1600,14 +2198,21 @@ class HouseholdSkills(HouseSkills):
                                      # Trays keep the old rule: the food container docked 0.2 m higher there and
                                      # dropped while coming down in place (classroom tray, r100).
                                      dzs=(0.2, 0.1, 0.3, 0.4, 0.5, 0.0) if basket and (hang > 0.08 or "tray" not in receptacle)
+                                     # the upper arm meets the camera mount at the highest lifts: fine steps below them
+                                     else (0.03, 0.0, -0.03, 0.06, -0.06, 0.1) if high_shelf_place
                                      else (0.0, 0.1, -0.1, 0.2),
-                                     distances=tuple(depth + d for d in (0.50, 0.42, 0.58, 0.66)))
+                                     # v3 2026-12-25: a bowl held at 30 deg reaches a wall-cabinet shelf only from
+                                     # 0.9-1.0 m, at other side offsets than 0.25 m (Cookware/Bakeware Storage).
+                                     side_offsets=(0.15, 0.35, 0.45, 0.05) if high_shelf_place else (),
+                                     check=shelf_entry_clear if high_shelf_place else None,
+                                     distances=tuple(depth + d for d in (0.50, 0.42, 0.58, 0.66))
+                                     + ((0.90, 1.00) if high_shelf_place else ()))
                 try:
                     first = next(gen)
                 except (RuntimeError, StopIteration) as exc:
                     errors.append(str(exc))
                     continue
-                first["target"] = spot
+                first["target"], first["high_shelf"] = spot, high_shelf_place
                 firsts.append((abs(first["angle"]) + abs(first["yaw_offset"]), len(firsts), first, gen, spot))
             if not firsts:
                 raise RuntimeError(errors[0] + (f" (and {len(errors) - 1} other spots)" if len(errors) > 1 else ""))
@@ -1624,18 +2229,19 @@ class HouseholdSkills(HouseSkills):
             for _, _, _, gen, spot in firsts:
                 try:
                     for plan in gen:
-                        plan["target"] = spot
+                        plan["target"], plan["high_shelf"] = spot, high_shelf_place
                         yield plan
                 except RuntimeError:
                     pass
 
         gen = plans()
         plan = self.go_dock(gen, receptacle)
-        for _ in range(3):
+        for _ in range(6 if high_shelf_place else 3):
             # demo100 v2 2026-12-14: a square-on basket dock passed planning, but from the base pose actually reached
             # the release missed IK (Team Colors 1, orange basket, 2x). Check every release pose from where the base
             # stopped and redock at the next planned pose (e.g. turned 15 deg, as Team Colors 0 passed) if one fails.
-            if all(self.solve(hand, np.asarray(p, float), R) is not None for p, R in plan["poses"]):
+            if all(self.solve(hand, np.asarray(p, float), R) is not None for p, R in plan["poses"]) and (
+                    not high_shelf_place or self.clear_posture(hand, *plan["poses"][0], plan["lift"]) is not None):
                 break
             ev = self.events[-1]
             ev["redocked_after_release_ik"] = ev.get("redocked_after_release_ik", 0) + 1
@@ -1647,7 +2253,8 @@ class HouseholdSkills(HouseSkills):
         self.goals[slot] = target
         if os.environ.get("CES_DEBUG_DIR"):
             print("place dock", np.round(target, 3), "base", np.round(plan["xy"], 2), round(np.degrees(plan["yaw"])),
-                  "lift", round(plan["lift"], 2), "angle", plan["angle"], "yaw_off", plan["yaw_offset"], flush=True)
+                  "lift", round(plan["lift"], 2), "angle", plan["angle"], "yaw_off", plan["yaw_offset"],
+                  "stopped at", np.round(self.base_pose(), 3).tolist(), "planned", np.round([*plan["xy"], plan["yaw"]], 3).tolist(), flush=True)
         (entry, R), (above, _), (at, _), (rise, _), (exit_, _) = plan["poses"]
         self.event("place", item=body, destination=receptacle, hand=hand)
         ev = self.events[-1]
@@ -1680,9 +2287,34 @@ class HouseholdSkills(HouseSkills):
             # ~1.35 m, crossing at that height jammed the arm under the wall cabinet (classroom bowl, r88).
             here = self.tcp(hand)
             if here[2] > at[2] + rise_by + 0.01:
+                Rh = self.d.site_xmat[self.sites[hand]].reshape(3, 3).copy()
+                low = at[2] + rise_by
+                out = at[:2] - here[:2]
+                far = float(np.linalg.norm(out))
+                # v3 2026-12-25: carried 0.25 m from the mast, a meal box came straight down onto the robot's own arm
+                # mount and was pushed out of the jaws (Coffee Service, 2 hands x 2). Come down further out then.
+                for step in (0.0, 0.06, 0.12, 0.18):
+                    if step >= far and step:
+                        break
+                    down = here[:2] + out * (step / max(far, 1e-6))
+                    if not any(self.load_hits_robot(hand, np.r_[down, z], Rh) for z in np.linspace(here[2], low, 6)):
+                        break
+                else:
+                    down = here[:2]
+                q_now = self.d.qpos[self.joints[hand]].copy()
+                near = self.solve(hand, np.r_[down, low], Rh, seeds=6)
                 try:
-                    self.pose_exact(hand, np.r_[here[:2], at[2] + rise_by], self.d.site_xmat[self.sites[hand]].reshape(3, 3).copy(),
-                                    speed=0.5, tries=2)
+                    if near is not None and np.max(np.abs(near - q_now)) > 1.2 and lift0 - lo > 0.02:
+                        # v3 2026-12-25: this close to the mast the arm can only go down by folding over (elbow 2.4 rad);
+                        # the fold pushed a meal box out of the jaws (Coffee Service). Lower the lift, arm still.
+                        self.set_lift(max(lo, lift0 - (here[2] - low)))
+                        self.settle_lift(150)
+                        ev["came_down_on_lift_m"] = round(lift0 - self.lift_value(), 3)
+                        raise RuntimeError("lowered on the lift")
+                    if np.linalg.norm(down - here[:2]) > 0.01:
+                        ev["lowered_further_out_m"] = round(float(np.linalg.norm(down - here[:2])), 3)
+                        self.pose_exact(hand, np.r_[down, here[2]], Rh, speed=0.5, tries=2)
+                    self.pose_exact(hand, np.r_[down, low], Rh, speed=0.5, tries=2)
                 except RuntimeError:
                     pass
                 self.verify_held()
@@ -1694,40 +2326,15 @@ class HouseholdSkills(HouseSkills):
             # Follow the straight line to the release posture instead, with the lift rising along it, and keep the
             # single move only when a waypoint has no IK. Same end posture as before.
             start, end_ = self.tcp(hand).copy(), at + [0, 0, rise_by]
-            n = max(2, int(np.ceil(np.linalg.norm(end_ - start) / 0.03)))
-            q_here = self.d.qpos[self.joints[hand]].copy()
-
-            def line(turn):
-                """Waypoints seeded from the previous one. turn=True also spreads the wrist turn into the release
-                frame over the path, every step limited to 0.5 rad; turn=False turns it on the first step."""
-                out, q_prev = [], q_here
-                Rc = Rotation.from_matrix(self.d.site_xmat[self.sites[hand]].reshape(3, 3).copy())
-                Rr = Rotation.from_matrix(R)
-                slerp = Slerp([0.0, 1.0], Rotation.concatenate([Rc, Rr]))
-                for i in range(1, n + 1):
-                    u = i / n
-                    Ru = slerp(u).as_matrix() if turn else R
-                    q = self.solve(hand, start + (end_ - start) * u, Ru, lift=lift0 + rise_by * u, seed=q_prev,
-                                   max_change=0.5 if turn or i > 1 else None)
-                    if q is None:
-                        return None
-                    q_prev = q
-                    out.append(np.r_[q, lift0 + rise_by * u])
-                return out
-
+            lift_a = self.lift_value()   # lift0, unless the load came down on the lift just above
+            lift_u = lambda u: lift_a + (lift0 + rise_by - lift_a) * u
             # v8 2026-12-21: turning the wrist on the first step re-posed the whole left arm at once (shoulder
             # 2.45 rad for a 92 deg wrist turn) and the small box pinched near its top slid out of the jaws
             # (archive storage, two-object carry r104-r110). Spread the turn first; keep the old path otherwise.
-            path = line(True) or line(False)
+            path = (self.load_clear_path(hand, end_, R, lift_u) or self.straight_path(hand, end_, R, True, lift_u=lift_u)
+                    or self.straight_path(hand, end_, R, False, lift_u=lift_u))
             if path:
-                prev_goal = self.targets[ids].copy()
-                for wp in path:
-                    seconds = max(float(np.max(np.abs(wp[:-1] - prev_goal[:-1]))) / 0.6, abs(wp[-1] - prev_goal[-1]) / 0.18, 0.06)
-                    steps = max(1, round(seconds * 50))
-                    for k in range(1, steps + 1):
-                        self.targets[ids] = prev_goal + (wp - prev_goal) * k / steps
-                        self.step()
-                    prev_goal = wp
+                self.follow_path(hand, path)
             else:
                 span = max(float(np.max(np.abs(self.targets[self.aids[hand]] - q_at))) / 0.6, rise_by / 0.18, 0.6)
                 self.interpolate(ids, goal, span)
@@ -1761,10 +2368,33 @@ class HouseholdSkills(HouseSkills):
                 # Open surface: arrive 10 cm above the entry first. The joint-space move from the carry pose dipped
                 # the hanging cup onto the table 15 cm short of the spot and the move on dragged it out of the
                 # jaws and off the edge (painting station, two-object carry, r111/r113/r114).
+                q_go = self.solve(hand, entry + [0, 0, 0.10], R)
+                # ... also when the single joint move swings the arm far: for a 13 deg wrist turn it moved one joint by
+                # 1.6 rad, tipping the box out of the jaws on the way (Batch Cooking 0).
+                if q_go is not None and (np.max(np.abs(q_go - self.d.qpos[self.joints[hand]])) > 1.0
+                                         or self.load_meets_robot(hand, [q_go])):
+                    clear = self.load_clear_path(hand, entry + [0, 0, 0.10], R)
+                    ev["arm_clear_of_load_path"] = clear is not None
+                    if clear:
+                        self.follow_path(hand, clear)
+                        self.verify_held()
                 try:
                     self.pose_exact(hand, entry + [0, 0, 0.10], R, speed=0.6, tries=2)
                 except RuntimeError:
                     pass
+            if enclosed and at[2] > 1.5:
+                deferred = abs(self.lift_value() - plan["lift"]) > 0.02
+                way = None if deferred else self.shelf_entry_path(hand, entry, R)
+                if way is None:
+                    q_in = self.clear_posture(hand, entry, R, plan["lift"])
+                    if q_in is not None:
+                        way = self.joint_path(hand, np.r_[q_in, plan["lift"]])
+                    if way is None and deferred:
+                        raise RuntimeError(f"No clear arm and lift path for {hand} to {receptacle}")
+                ev["checked_shelf_entry_path"] = way is not None
+                if way:
+                    self.follow_path(hand, way)
+                    self.verify_held()
             # Re-aimed like `above` below, in case the loaded arm stops short.
             self.pose_exact(hand, entry, R, speed=0.6, tries=3)
             if os.environ.get("CES_DEBUG_DIR"):
@@ -1782,6 +2412,10 @@ class HouseholdSkills(HouseSkills):
                 self.pose_exact(hand, at + [0, 0, dz], R, stop=landed)
                 if landed():
                     break
+            if tipped and landed():
+                # The near bottom edge is down, the far side up: with the fingers opened 1.5 cm it settles flat by itself.
+                up = float(np.clip(self.d.body(body).xmat.reshape(3, 3)[2, 2], -1, 1))
+                ev["tilt_at_release_deg"] = round(float(np.degrees(np.arccos(up))), 1)
         if os.environ.get("CES_DEBUG_DIR"):
             print("pre-relieve q err", np.round(self.targets[self.aids[hand]] - self.d.qpos[self.joints[hand]], 3), "tcp", self.tcp(hand).round(3),
                   "robot-robot", sorted({f"{self.m.body(self.m.geom_bodyid[c.geom1]).name}~{self.m.body(self.m.geom_bodyid[c.geom2]).name}" for c in self.d.contact
@@ -1804,7 +2438,13 @@ class HouseholdSkills(HouseSkills):
                                            if (self.m.geom_bodyid[c.geom1] in self.robot_bodies) != (self.m.geom_bodyid[c.geom2] in self.robot_bodies)}),
                   "q err", np.round(self.targets[self.aids[hand]] - self.d.qpos[self.joints[hand]], 3), flush=True)
         mode = self.grasp_frames.get(hand, {}).get("mode")
-        self.targets[self.fingers[hand]] = OPEN
+        grip_q = self.d.qpos[self.m.jnt_qposadr[self.m.actuator_trnid[self.fingers[hand], 0]]].copy()
+        # v3 2026-12-25: with one finger inside a cup, opening all the way drove that finger into the opposite wall, and
+        # the cup already standing on the tray rose with the hand (Classroom Reset 1). Let go by 1.5 cm, rise, then open.
+        wall_pinch = tipped or (mode == "angled" and by_lift and self.by_body[body]["category"] in ("cup", "mug") and np.all(np.abs(grip_q) < 0.012))
+        self.targets[self.fingers[hand]] = grip_q + np.sign(OPEN) * 0.015 if wall_pinch else OPEN
+        if wall_pinch:
+            ev["opened_a_little_first"] = True
         del self.held[hand]
         self.grasp_frames.pop(hand, None)
         self.advance(0.5)
@@ -1824,9 +2464,15 @@ class HouseholdSkills(HouseSkills):
                 if by_lift:
                     # Leave the way it came in: up on the lift, arm still (v8 2026-12-21).
                     self.set_lift(self.lift_value() + 0.10)
+                    if wall_pinch:
+                        self.settle_lift(150)
+                        self.targets[self.fingers[hand]] = OPEN
+                        self.advance(0.2)
                 else:
                     self.pose({hand: (back, open_R)}, speed=0.6)
                     self.pose({hand: (exit_, open_R)}, speed=0.6)
+                    if wall_pinch:
+                        self.targets[self.fingers[hand]] = OPEN
             except RuntimeError as exc:
                 if os.environ.get("CES_DEBUG_DIR"):
                     print("retreat pose failed:", exc, self.xyz(body).round(3), flush=True)
@@ -1919,8 +2565,20 @@ class HouseholdSkills(HouseSkills):
             # The level rim pinch lets the load pivot; vary tilt and pinch depth
             # and keep the first variant that physically completes.
             candidates = [dict(hand=h, mode="tangent", pitch=p, pinch=d)
-                          for p, d in ((0, 0.026), (15, 0.026), (0, 0.034), (15, 0.018), (0, 0.018), (15, 0.034))
+                          # v3 2026-12-25: with a level wrist the YAM's tall gripper body landed on the bowl's near rim
+                          # (0 of 72 tries). Tilted down, the fingers pass over it; level tries stay as the last resort.
+                          for p, d in ((45, 0.026), (35, 0.026), (55, 0.026), (45, 0.018), (45, 0.034), (0, 0.026), (15, 0.026))
                           for h in hands if h != "both"]
+            if item["category"] == "bowl":
+                # v3 2026-12-25: pinch the near wall with the hand pointing forward and down instead. The fingers lie
+                # along the sloping wall, the gripper stays outside the rim, and the hand is ~7 cm nearer the robot
+                # over the shelf than with the side pinch.
+                candidates = [dict(hand=h, mode="angled", pitch=p) for p in (30, 38, 45) for h in hands if h != "both"] + candidates
+                if (receptacle in ENCLOSED or receptacle in self.bindings) and target[2] > 1.5:
+                    # v3 2026-12-25: pinched at 30-45 deg the bowl turned in the fingers until the pads lay flat on its
+                    # sloping wall and slid out after ~45 s, robot moving or not. At 65 deg they lie flat from the
+                    # start: 1 deg of turning in 60 s. place_object then sets the bowl down tipped, near edge first.
+                    candidates = [dict(hand=h, mode="angled", pitch=65) for h in hands if h != "both"] + candidates
 
         if self.grip_high and item["category"] == "drink_bottle" and "side" in modes:
             # 03:10 2026-12-14: with the high side grip, Team Colors 1's first bottle slipped out before the carry in
@@ -1998,7 +2656,7 @@ class HouseholdSkills(HouseSkills):
     # ------------------------------------------------------ demo100: basket carry
     ROOM_OF = {"kitchen_counter": "kitchen", "dining_table": "dining"}
 
-    def free_surface_spots(self, receptacle, body, radius, solid_only=False):
+    def free_surface_spots(self, receptacle, body, radius, solid_only=False, outline=False):
         """Free spots for `body` on an open surface, nearest the robot-side edge first (demo100, 2026-12-12)."""
         from cross_episode_sim.tasks.breakfast.scene import SUPPORTS, support_bounds
         from .navigation import _corners
@@ -2025,20 +2683,31 @@ class HouseholdSkills(HouseSkills):
             # basin) passed the obstacle test and a carried basket was set down into the sink (Reading Return 2).
             geomid = np.zeros(1, np.int32)
             for dx, dy in ((0, 0), (1, 1), (1, -1), (-1, 1), (-1, -1)):
-                p = np.array([xy[0] + 0.7 * radius * dx, xy[1] + 0.7 * radius * dy, top + 0.30])
+                p = np.array([xy[0] + 0.7 * reach[0] * dx, xy[1] + 0.7 * reach[1] * dy, top + 0.30])
                 dist = mj.mj_ray(self.m, self.d, p, np.array([0.0, 0.0, -1.0]), None, 1, -1, geomid)
                 if dist < 0 or self.m.geom_bodyid[geomid[0]] not in table or abs(p[2] - dist - top) > 0.01:
                     return False
             return True
 
-        spots = []
-        for x in np.arange(lo[0] + radius, hi[0] - radius + 1e-9, 0.03):
-            for y in np.arange(lo[1] + radius, hi[1] - radius + 1e-9, 0.03):
-                xy = np.array([x, y])
-                gap = min((np.linalg.norm(np.clip(xy, bl, bh) - xy) for bl, bh in boxes), default=np.inf)
-                if gap > radius + 0.02 and (not solid_only or solid(xy)):
-                    edge = max(np.array([lo[0], hi[0]]) * outward[0]) + max(np.array([lo[1], hi[1]]) * outward[1])
-                    spots.append((edge - xy @ outward, np.r_[xy, top + 0.002]))
+        spots, reach = [], np.array([radius, radius])
+        for square in (True,) if outline else (False, True) if solid_only else (False,):
+            if square:
+                # v3 2026-12-25: a 0.62 m circle for the tray never fits a 0.50 m deep side table, though the tray itself
+                # does (Sports Pickup 1). Trays are set down square to the table edge: try their real outline.
+                half = np.sort(self.object_box(body)[0][:2]) + 0.02
+                reach = half if abs(outward[0]) > abs(outward[1]) else half[::-1]
+            for x in np.arange(lo[0] + reach[0], hi[0] - reach[0] + 1e-9, 0.03):
+                for y in np.arange(lo[1] + reach[1], hi[1] - reach[1] + 1e-9, 0.03):
+                    xy = np.array([x, y])
+                    if square:
+                        clear = all(np.any((xy + reach + 0.02 < bl) | (xy - reach - 0.02 > bh)) for bl, bh in boxes)
+                    else:
+                        clear = min((np.linalg.norm(np.clip(xy, bl, bh) - xy) for bl, bh in boxes), default=np.inf) > radius + 0.02
+                    if clear and (not solid_only or solid(xy)):
+                        edge = max(np.array([lo[0], hi[0]]) * outward[0]) + max(np.array([lo[1], hi[1]]) * outward[1])
+                        spots.append((edge - xy @ outward, np.r_[xy, top + 0.002]))
+            if spots:
+                break
         if not spots:
             raise RuntimeError(f"No free spot on {receptacle} for {body}")
         return [p for _, p in sorted(spots, key=lambda t: t[0])]
@@ -2074,10 +2743,39 @@ class HouseholdSkills(HouseSkills):
             self.tuck()
             self.dock_house(self.xyz(body), src_room, "both", distance=distance, lateral_shift=0.0, lift=0.49)
             self.grip_basket_tabs(body)
+            hit = self.lowering_meets(body, spot, dst_room)
+            if hit:
+                # v3 2026-12-25: with the tray 30 cm inside the edge the lift carriage came down on the table top and the
+                # tray stayed 4 cm in the air (Office Deliveries 1). Use a spot nearer the edge, by the tray's outline.
+                near = self.free_surface_spots(receptacle, body, 0.31, solid_only=True, outline=True)[:40]
+                better = next((p for p in [*free, *near] if not self.lowering_meets(body, p, dst_room)), None)
+                self.events[-1]["spot_moved_for_robot_body"] = dict(met=list(hit), spot=None if better is None else np.round(better, 3).tolist())
+                spot = spot if better is None else better
             self.carry_basket_to(body, slot, spot, dst_room)
 
         candidates = [dict(spot=p, distance=d) for p in spots[:4] for d in (0.48, 0.42, 0.54)]
         self.attempt(f"carry_basket {role} -> {receptacle}", candidates, run)
+
+    def lowering_meets(self, body, spot, room):
+        """What the robot's own body would press on, docked with the held tray over `spot` and lowered to it."""
+        s, theta = self.scratch, self.d.qpos[self.m.joint(NS + "base_theta").qposadr[0]]
+        base = np.array([self.d.joint(NS + "base_" + k).qpos[0] for k in ("x", "y")])
+        rel = self.xyz(body)[:2] - base
+        reach, side = rel @ [np.sin(theta), -np.cos(theta)], rel @ [np.cos(theta), np.sin(theta)]
+        out = np.asarray(self.manifest["outward"][room], float)[:2]
+        turn = np.arctan2(-out[0], out[1])                 # base facing the surface, as dock_house parks it
+        at = np.asarray(spot[:2], float) - reach * np.array([np.sin(turn), -np.cos(turn)]) - side * np.array([np.cos(turn), np.sin(turn)])
+        s.qpos[:] = self.d.qpos
+        for k, v in zip(("x", "y", "theta"), (*at, turn)):
+            s.qpos[self.m.joint(NS + "base_" + k).qposadr[0]] = v
+        s.qpos[self.m.joint(NS + "lift_joint").qposadr[0]] += spot[2] - self.xyz(body)[2]
+        mj.mj_fwdPosition(self.m, s)
+        for c in s.contact:
+            b1, b2 = int(self.m.geom_bodyid[c.geom1]), int(self.m.geom_bodyid[c.geom2])
+            for one, two in ((b1, b2), (b2, b1)):
+                if c.dist < -0.003 and one in self.robot_bodies and one not in self.finger_bodies and two not in self.robot_bodies:
+                    return self.m.body(one).name.replace(NS, ""), self.m.body(two).name
+        return None
 
     def lift_bounds(self):
         """Usable lift values: 0..1 as before, cut to the model's joint range (the v8 LinearBot's lift zero is
@@ -2113,11 +2811,44 @@ class HouseholdSkills(HouseSkills):
             raise RuntimeError(f"{body} handles do not face the two hands (handle axis "
                                f"{np.degrees(np.arccos(abs(unit(left - right) @ left_dir))):.0f} deg off)")
         poses = {}
+        wall = mj.mj_name2id(self.m, mj.mjtObj.mjOBJ_GEOM, f"{body}_handle1") < 0
         for hand, p in (("left", left), ("right", right)):
             options = [frame(-UP, s * jaw) for s in (1, -1)]
             R_ok = next((Rg for Rg in options if self.solve(hand, p, Rg, seeds=8) is not None), options[0])
+            if wall and self.wall_pinch_blocked(hand, p, R_ok, body):
+                # v3 2026-12-25: a bowl standing against the middle of the end wall kept the inner finger out
+                # (Reading Return 0, 11 tries). Pinch the same wall beside it, as near the middle as is free.
+                for shift in (0.03, -0.03, 0.05, -0.05, 0.07, -0.07, 0.09, -0.09):
+                    q = p + shift * R[:, 1]
+                    free = self.solve(hand, q, R_ok, seeds=8) is not None and not self.wall_pinch_blocked(hand, q, R_ok, body)
+                    if os.environ.get("CES_DEBUG_DIR"):
+                        print("wall pinch", hand, "shift", shift, "free", free, flush=True)
+                    if free:
+                        p = q
+                        self.events[-1].setdefault("wall_pinch_shift_m", {})[hand] = shift
+                        break
             poses[hand] = (p, R_ok)
         return poses
+
+    def wall_pinch_blocked(self, hand, p, R, body):
+        """Would this hand's fingers, opened for a tray wall, meet something other than the tray at p?"""
+        q = self.solve(hand, p, R, seeds=8)
+        if q is None:
+            return False
+        s = self.scratch
+        s.qpos[:] = self.d.qpos
+        s.qpos[self.joints[hand]] = q
+        for j in (7, 8):
+            s.qpos[self.m.joint(NS + f"joint{j}_{SIDES[hand]}").qposadr[0]] = -0.018   # 1.3 cm opening + 5 mm clearance
+        mj.mj_fwdPosition(self.m, s)
+        tray = self.m.body_rootid[self.m.body(body).id]
+        own = {b for b in self.finger_bodies if self.m.body(b).name.endswith("_" + SIDES[hand])}
+        for c in s.contact:
+            b1, b2 = int(self.m.geom_bodyid[c.geom1]), int(self.m.geom_bodyid[c.geom2])
+            for one, two in ((b1, b2), (b2, b1)):
+                if one in own and two not in self.robot_bodies and self.m.body_rootid[two] != tray and c.dist < 0:
+                    return True
+        return False
 
     def fit_lift(self, targets):
         """Set the lift so every (hand, position, rotation) in targets has IK; the lift moves first."""
@@ -2244,17 +2975,26 @@ class HouseholdSkills(HouseSkills):
             self.set_lift(self.lift_value() - 0.004)
             self.settle_lift(20)
         if support is not None and not self.contacts(body, support):
-            raise RuntimeError(f"{body} did not reach {support} (basket z {self.xyz(body)[2]:.3f})")
+            hits = sorted({f"{self.m.body(self.m.geom_bodyid[c.geom1]).name}~{self.m.body(self.m.geom_bodyid[c.geom2]).name}" for c in self.d.contact
+                           if (self.m.geom_bodyid[c.geom1] in self.robot_bodies) != (self.m.geom_bodyid[c.geom2] in self.robot_bodies)
+                           or self.m.body(body).id in self.m.geom_bodyid[[c.geom1, c.geom2]]})
+            raise RuntimeError(f"{body} did not reach {support} (basket z {self.xyz(body)[2]:.3f}, lift {self.lift_value():.3f}"
+                               f" at {self.d.qpos[self.m.joint(NS + 'lift_joint').qposadr[0]]:.3f}, touching {hits})")
         self.verify_held()
         hands = [h for h, b in self.held.items() if b == body]
+        # v3 2026-12-25: a tray wall is let go with the same 1.3 cm it was gripped with. The full 4.7 cm pushed the
+        # inner finger into a cup standing next to the wall (Lunch Station 0, all attempts). Open fully once clear.
+        walls = mj.mj_name2id(self.m, mj.mjtObj.mjOBJ_GEOM, f"{body}_handle1") < 0
         for h in hands:
-            self.targets[self.fingers[h]] = OPEN
+            self.targets[self.fingers[h]] = -0.013 if walls else OPEN
             del self.held[h]
         for _ in range(40):
             self.step()
             self.waits["finger_opening"] = self.waits.get("finger_opening", 0) + 0.02
         self.set_lift(self.lift_value() + 0.10)
         self.settle_lift()
+        for h in hands:
+            self.targets[self.fingers[h]] = OPEN
         for _ in range(50):
             if np.linalg.norm(self.d.cvel[self.m.body(body).id]) < 0.025:
                 break

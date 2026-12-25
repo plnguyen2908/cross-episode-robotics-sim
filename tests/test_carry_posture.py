@@ -89,11 +89,12 @@ def test_composite_centered_carry_falls_back_when_route_is_blocked(monkeypatch):
     events = []
     c.retreat_before_loaded_tuck = lambda: events.append('retreat')
     c.record = lambda **kw: events.append('record')
+    c.angled_back_out = lambda: events.append('angled back-out') or False   # tried, no free way out
     monkeypatch.setattr(carry_posture, 'center_loaded_payload', lambda c, **kw: events.append('center') or True)
     monkeypatch.setattr(carry_posture, 'retain_if_route_clear', lambda c: False)
     monkeypatch.setattr(BreakfastEpisode, 'prepare_carry_transition', lambda c: events.append('checked fallback'))
     c.prepare_carry_transition()
-    assert events == ['center', 'retreat', 'center', 'record', 'checked fallback']
+    assert events == ['center', 'retreat', 'center', 'angled back-out', 'record', 'checked fallback']
     assert not c._retained_carry_posture
 
 

@@ -63,7 +63,42 @@ def save_model(model,path,buffer=None):
         runtime.artifacts[key(path)]='live episode model'
         return
     import mujoco
-    return mujoco.mj_saveModel(model,path,buffer)
+    if path is None:return mujoco.mj_saveModel(model,path,buffer)
+    save_shared_model(model,path)
+
+
+def save_shared_model(model,path):
+    """Save a compiled model, sharing disk space with an identical earlier one.
+
+    Stages launched separately each save the same 0.6-1.8 GB model. When this
+    stage (<run>/<stage>/<folder>/model.mjb) or a neighbouring stage of the run
+    already holds the same bytes, the new file is a hard link to it. Every path
+    stays valid, also after other stages are deleted.
+    """
+    import mujoco,os
+    path=Path(path);buffer=np.empty(mujoco.mj_sizeModel(model),np.uint8)
+    mujoco.mj_saveModel(model,None,buffer)
+    # Never write through an existing link: that would change the other stages.
+    path.unlink(missing_ok=True)
+    stage=path.absolute().parent.parent;found={}
+    for other in [*stage.glob('*/model.mjb'),*stage.parent.glob('*/private_checkpoint/model.mjb'),
+                  *stage.parent.glob('*/state_recording/model.mjb')]:
+        try:info=other.stat()
+        except OSError:continue
+        if info.st_size==len(buffer):found[info.st_dev,info.st_ino]=(info.st_mtime,other)
+    for _,other in sorted(found.values(),reverse=True)[:3]:
+        try:
+            if same_bytes(other,buffer):os.link(other,path);return
+        except OSError:continue
+    buffer.tofile(path)
+
+
+def same_bytes(path,buffer,chunk=1<<26):
+    with open(path,'rb') as file:
+        for start in range(0,len(buffer),chunk):
+            part=np.fromfile(file,np.uint8,chunk)
+            if not np.array_equal(part,buffer[start:start+chunk]):return False
+        return not file.read(1)
 
 
 def save_image(image,path):

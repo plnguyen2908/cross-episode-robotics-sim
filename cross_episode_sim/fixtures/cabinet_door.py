@@ -132,7 +132,7 @@ class CabinetDoorTest(CrossRoomManipulation):
                         else self.embodiment.is_finger(robot) or robot in {
                             self.profile.namespace+'gripper/'+side+'_follower'
                             for side in ('left', 'right')})
-            if other in self.handle_bids and intended:
+            if other in self.handle_bids and intended and not getattr(self, '_free_reach', False):
                 continue
             return dict(bodies=[na, nb], depth_m=-float(c.dist))
         depth = self.robot_self_penetration(data)
@@ -221,6 +221,9 @@ class CabinetDoorTest(CrossRoomManipulation):
         from cross_episode_sim.control.smooth_action import joint_commands
         path, durations = joint_commands(self, path, dt, contact=(hinge_target is not None or bool(getattr(self, 'articulating', False))
                         or stage.startswith(('press ', 'contact ', 'push '))), start=current)
+        if stage in ('reach door push', 'fold arm after door push'):
+            from cross_episode_sim.fixtures.door_push import slower
+            path, durations = slower(path, durations, current, getattr(self, '_door_reach_slowdown', 1.))
         for q, sample_dt in zip(path, durations):
             self.data.ctrl[self.arm_aids] = self.bounded_arm_command(q)
             self.tick(float(sample_dt))

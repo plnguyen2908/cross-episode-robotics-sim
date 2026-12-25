@@ -448,7 +448,18 @@ def _build_scene_once(output, params, specification):
             q = d.qpos[adr+3:adr+7].copy(); turn = np.array([np.sqrt(.5), 0., 0., np.sqrt(.5)]); out = np.zeros(4)
             mujoco.mju_mulQuat(out, turn, q); d.qpos[adr+3:adr+7] = out; mujoco.mj_forward(m, d)
             info['quat'] = out.tolist()
-    reserved = allocate_sites(m, d, requests)
+    try:
+        reserved = allocate_sites(m, d, requests)
+    except ValueError as exc:
+        # v3 2026-12-25: the realistic look removes the baskets' handle tabs after this step (appearance._real_basket),
+        # but their 44 cm span was still reserved, so Game Reset never fit on a lounge table. Retry without the tabs;
+        # only when the usual search fails, so scenes that already fit keep their arrangement.
+        tabs = [g for g in range(m.ngeom) if '_basket_prop_handle' in (m.geom(g).name or '')]
+        if not (params.get('appearance') or {}).get('realistic') or not tabs or 'No separated supported' not in str(exc):
+            raise
+        m.geom_contype[tabs] = 0; m.geom_conaffinity[tabs] = 0
+        print(f'Site search repeated without basket handle tabs: {exc}', flush=True)
+        reserved = allocate_sites(m, d, requests)
     if 'microwave' in bindings:
         from cross_episode_sim.generation.fixture_sweep import door_sweep_boxes
         # Counter props must remain clear while the door moves, not merely

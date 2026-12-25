@@ -85,6 +85,11 @@ class CompositeController(ContainedPayloadMixin,BreakfastEpisode):
             self._retained_carry_posture = bool(centered and retain_if_route_clear(self))
             if self._retained_carry_posture:
                 return
+            if self.angled_back_out():
+                centered = center_loaded_payload(self, allow_preflight_fallback=True)
+                self._retained_carry_posture = bool(centered and retain_if_route_clear(self))
+                if self._retained_carry_posture:
+                    return
             # Centered carry is an optimization, not a new task precondition.
             # Fall back from this measured state to the normal checked loaded
             # posture when the destination has no route for the retained arm.

@@ -400,6 +400,7 @@ def push_close_motion(c, target, axis, anchor, handle, normal, sign):
 
     Physical failures propagate; they are never relabeled successful.
     """
+    c._door_reach_start = None
     for _ in range(3):
         if abs(c.angle()-target) <= opening_tolerance():
             return

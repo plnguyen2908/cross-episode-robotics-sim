@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from cross_episode_sim.navigation.local_astar import forward_route
+from cross_episode_sim.navigation.local_astar import forward_route, heading_route
 
 
 def plan_same_room_route(start, final, on_floor, pose_clear, reverse=0.0):
@@ -50,6 +50,16 @@ def plan_same_room_route(start, final, on_floor, pose_clear, reverse=0.0):
                 accepted=(path,metrics)
                 break
             if accepted is not None:break
+        if accepted is None and 'swept clearance' in str(original):
+            # Turning straight toward the goal is blocked at one end: search turns and steps together.
+            for distance in departures[:4]:
+                try:
+                    path,metrics=heading_route(start,final,local_floor,pose_clear,reverse=distance)
+                except RuntimeError:
+                    continue
+                if distance:metrics['reverse_undock_m']=distance
+                accepted=(path,metrics)
+                break
         if accepted is None:raise original
         path,metrics=accepted
     for index in range(1, len(path)):

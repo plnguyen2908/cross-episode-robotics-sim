@@ -170,6 +170,75 @@ def preflight_push(c, pose, joints, target, addresses, surface=None, direction=N
         previous = float(angle)
 
 
+@contextmanager
+def thicker_door(c, gid, pad):
+    """Plan and check as if the (box) door panel were `pad` m larger on every side; physics never steps meanwhile."""
+    m = c.model
+    if pad and m.geom_type[gid] != mujoco.mjtGeom.mjGEOM_BOX:
+        raise RuntimeError('Door panel is not a box')
+    kept = m.geom_size[gid].copy(), m.geom_aabb[gid].copy(), float(m.geom_rbound[gid])
+    try:
+        m.geom_size[gid] += pad
+        m.geom_aabb[gid, 3:] += pad
+        m.geom_rbound[gid] += 2*pad
+        yield
+    finally:
+        m.geom_size[gid], m.geom_aabb[gid], m.geom_rbound[gid] = kept
+
+
+def free_swing(c, gid, start, end, pad=0.):
+    """Free joint path that touches nothing and clears a door panel `pad` m thicker on every side."""
+    try:
+        with thicker_door(c, gid, pad):
+            c.handles_are_obstacles = c._free_reach = True
+            try:
+                c.load_world()
+                path = c.planner.plan_joints(list(map(float, start)), list(map(float, end)))
+                c.validate_door_path(path, np.asarray(start))
+            finally:
+                c.handles_are_obstacles = c._free_reach = False
+    finally:
+        c.load_world()
+    return list(path)
+
+
+def fold_after_push(c, gid, addresses):
+    """Bring the arm back to its posture before the push, ahead of the drive to the next dock.
+
+    2026-12-25: the base drove on with the arm stretched along the half-closed door and parked it against the door,
+    where no further arm motion could be planned (Stove Changeover 2)."""
+    folded = getattr(c, '_door_reach_start', None)
+    if folded is None:
+        return
+    try:
+        path = free_swing(c, gid, c.data.qpos[addresses].copy(), folded)
+    except RuntimeError as exc:
+        c.record(door_push_fold_skipped=str(exc))
+        return
+    live, probe = c.data, mujoco.MjData(c.model)
+    probe.qpos[:] = live.qpos
+    probe.qpos[addresses] = folded
+    mujoco.mj_forward(c.model, probe)
+    try:
+        c.data = probe
+        pose = c.tcp().copy()
+    finally:
+        c.data = live
+    c._door_reach_slowdown = 2.
+    stage = 'fold arm after door push'
+    c._door_plans = {stage: path}
+    c.plan_and_move(stage, pose)
+
+
+def slower(path, durations, start, factor):
+    """Stretch a commanded path by `factor`, keeping the command interval."""
+    path = np.asarray(path, float)
+    n = int(np.ceil(factor))
+    previous = np.vstack([start, path[:-1]])
+    fine = np.concatenate([a+(b-a)*np.arange(1, n+1)[:, None]/n for a, b in zip(previous, path)])
+    return fine, np.repeat(np.asarray(durations, float)*factor/n, n)
+
+
 def refresh_panel_contact(c, contact, surface, direction, reference_angle):
     """Transport the planned contact with the measured passive hinge motion."""
     measured = c.angle()
@@ -216,14 +285,24 @@ def push_open_door(c, target):
                 initial = c.data.qpos.copy(); initial[addresses] = pre_q
                 c.validate_door_path(approach, pre_q, initial_qpos=initial)
             def plan_reach(pre_q):
-                c.handles_are_obstacles = True
-                try:
-                    c.load_world()
-                    reach = c.planner.plan_joints(current.tolist(), pre_q)
-                finally:
-                    c.handles_are_obstacles = False
-                    c.load_world()
-                c.validate_door_path(reach, current)
+                # 2026-12-25: at full speed the arm trails its commands by 3-5 degrees; a swing planned 0.8 mm past the
+                # door edge caught it and dragged the half-closed door open again (Stove Changeover 1). Plan around a
+                # thicker door where possible, and swing slower the smaller that margin is.
+                # After a first push the arm stands right beside the door: then go back through the posture it had before.
+                before = getattr(c, '_door_reach_start', None)
+
+                swing = lambda start, end, pad: free_swing(c, gid, start, end, pad)
+                for pad, slowdown, via in ((.025, 2., None), (.025, 2., before), (.012, 3., before), (0., 4., None)):
+                    try:
+                        # The start may stand closer to the door than the margin; leave it with the real door size.
+                        reach = swing(current, pre_q, pad) if via is None else [*swing(current, via, 0.), *swing(via, pre_q, pad)]
+                        break
+                    except RuntimeError as exc:
+                        c.record(door_reach_margin_rejected=[pad, via is not None, str(exc)])
+                        if not pad:
+                            raise
+                c._door_reach_slowdown = slowdown
+                c.record(door_reach_margin_m=pad, door_reach_slowdown=slowdown, door_reach_via_start_posture=via is not None)
                 return reach
             try:
                 pre, reach, approach = prepare_panel_push(contact,
@@ -245,6 +324,8 @@ def push_open_door(c, target):
                  push_tilt_degrees=tilt, rejected_push_candidates=len(errors),
                  rejected_push_errors=errors)
         c._door_plans = {'reach door push': reach}
+        if getattr(c, '_door_reach_start', None) is None:
+            c._door_reach_start = current.tolist()
         c.plan_and_move('reach door push', pre)
         # The passive door can drift during the free-space reach. Recompute
         # contact in its measured frame; the old approach was checked against
@@ -310,3 +391,5 @@ def push_open_door(c, target):
         c.tick(.5)
         if abs(c.angle()-target) >= opening_tolerance() or pad_force(c, gid) > .05:
             raise RuntimeError('Door did not remain at its target and released after the push')
+        if closing and abs(target) > opening_tolerance():
+            fold_after_push(c, gid, addresses)

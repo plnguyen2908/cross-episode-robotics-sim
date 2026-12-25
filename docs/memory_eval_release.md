@@ -2,8 +2,8 @@
 
 **Current status (2026-11-27, released):** the memory code is on GitHub main and the memory data is on the
 Hugging Face dataset `plnguyen2908/cross-episodic-sim` (`memory/archives/`, 14 archives, sizes and sha256 checked
-against `MANIFEST.json`, unpacked by `prepare_eval_data.py --memory`). To run it, follow the README section
-"Household evaluation on Slurm".
+against `MANIFEST.json`, unpacked by `prepare_eval_data.py --memory`). To run it, follow
+[household_evaluation.md](household_evaluation.md).
 
 What was checked from a fresh clone and a fresh download (the clean-room test, section 5), with `qwen_replan`
 and memory:

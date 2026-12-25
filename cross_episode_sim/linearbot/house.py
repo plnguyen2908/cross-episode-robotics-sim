@@ -202,7 +202,7 @@ class HouseSkills(LinearBotSkillInterface):
 
     def robot_outline(self):
         """Planar collision points of the robot and held payloads, relative to the base."""
-        from .navigation import _corners
+        from .navigation import _corners, _hull
 
         base = np.array([self.d.joint(NS + "base_" + k).qpos[0] for k in ("x", "y")])
         held = {self.m.body_rootid[self.m.body(item).id] for item in self.held.values()}
@@ -216,7 +216,10 @@ class HouseSkills(LinearBotSkillInterface):
         points = np.concatenate(points)
         # Small margin around the outline for tracking error.
         center = points.mean(0)
-        return center + (points - center) * (1 + 0.04 / max(np.linalg.norm(points - center, axis=1).max(), 0.1))
+        outline = center + (points - center) * (1 + 0.04 / max(np.linalg.norm(points - center, axis=1).max(), 0.1))
+        # v3 2026-12-25: the outer boundary only. Every checked turn angle rebuilt it from all corners; with two finely
+        # split cups in hand one route search ran past the 2 h limit (Studio Cleanup 1).
+        return _hull(outline)
 
     def floor_grid(self):
         from .navigation import FloorGrid

@@ -92,6 +92,25 @@ def footprint_on_surface(controller, gid, xy, radius):
     return bool(np.all(np.abs(local[:,:2]-aabb[:2])<=aabb[3:5]+1e-9))
 
 
+def slab_grid(controller, gid, radius, ny, nx):
+    """Grid of spots whose footprint box stays on the slab, laid out along the slab's own sides.
+
+    2026-12-25: placing the first cup turned the basket by a fraction of a degree; a room-aligned grid then lost its
+    whole outer ring to footprint_on_surface, and only spots 1-10 cm out of reach were left (Studio Cleanup 2)."""
+    aabb=controller.model.geom_aabb[gid]
+    rotation=controller.data.geom_xmat[gid].reshape(3,3)
+    center=controller.data.geom_xpos[gid]+rotation @ aabb[:3]
+    yaw=float(np.arctan2(rotation[1,0],rotation[0,0]))
+    quarter=int(np.round(yaw/(np.pi/2)))
+    turn=yaw-quarter*np.pi/2
+    half=aabb[3:5][::-1] if quarter%2 else aabb[3:5]
+    c,s=np.cos(turn),np.sin(turn)
+    reach=half-np.array([radius[0]*c+radius[1]*abs(s),radius[0]*abs(s)+radius[1]*c])-1e-6
+    if np.any(reach<0): return []
+    return [center[:2]+np.array([c*x-s*y,s*x+c*y])
+            for y in np.linspace(-reach[1],reach[1],ny) for x in np.linspace(-reach[0],reach[0],nx)]
+
+
 def candidates(controller, role, obj):
     from scipy.spatial.transform import Rotation
 
@@ -118,13 +137,46 @@ def candidates(controller, role, obj):
         a,b=bounds(controller.model,controller.data,other['body'])
         if b[2] > hi[2] and a[2] < hi[2]+extent[2]: obstacles.append((a,b))
     result=[]
-    for y in np.linspace(lo[1]+radius[1],hi[1]-radius[1],5):
-        for x in np.linspace(lo[0]+radius[0],hi[0]-radius[0],7):
+    basket=role.endswith('_basket')
+    room_grid=lambda ny,nx: [(x,y) for y in np.linspace(lo[1]+radius[1],hi[1]-radius[1],ny)
+                             for x in np.linspace(lo[0]+radius[0],hi[0]-radius[0],nx)]
+    for x,y in slab_grid(controller,gid,radius,5,7) if basket else room_grid(5,7):
             p=np.array([x,y,hi[2]])
             if np.any(p[:2]-radius<lo[:2]) or np.any(p[:2]+radius>hi[:2]): continue
             if not footprint_on_surface(controller,gid,p[:2],radius): continue
             if any(np.all(p[:2]+radius>a[:2]) and np.all(p[:2]-radius<b[:2]) for a,b in obstacles): continue
             result.append(p)
+    if not result and role.endswith('_basket'):
+        # v3 2026-12-25: boxes around round items leave no spot beside a bowl or cup although the items themselves
+        # fit diagonally (Cafeteria Cleanup, Studio Cleanup). Retry on a finer grid with the real footprints, with
+        # the same 12 mm gap to the walls and to every item.
+        from scipy.spatial import ConvexHull
+        def hull(points):
+            points=np.asarray(points)[:,:2]
+            return points[ConvexHull(points).vertices]
+        def gap(a,b):
+            # Separating-axis distance of two convex outlines (a lower bound of the true gap).
+            best=-np.inf
+            for poly in (a,b):
+                edge=np.roll(poly,-1,axis=0)-poly
+                normal=np.c_[edge[:,1],-edge[:,0]]/np.maximum(np.linalg.norm(edge,axis=1),1e-12)[:,None]
+                pa,pb=a@normal.T,b@normal.T
+                best=max(best,float(np.max(np.maximum(pb.min(0)-pa.max(0),pa.min(0)-pb.max(0)))))
+            return best
+        shape=hull(placed-np.array([*(placed.max(0)+placed.min(0))[:2]/2,0.]))
+        others=[]
+        for other in controller.manifest['bindings']:
+            if other['body'] in (obj, spec['body']): continue
+            v=collision_vertices(controller.model,controller.data,controller.descendants(other['body']))
+            if v[:,2].max() > hi[2] and v[:,2].min() < hi[2]+extent[2]: others.append(hull(v))
+        for x,y in slab_grid(controller,gid,radius,25,21):
+                p=np.array([x,y,hi[2]])
+                if np.any(p[:2]-radius<lo[:2]-1e-9) or np.any(p[:2]+radius>hi[:2]+1e-9): continue
+                if not footprint_on_surface(controller,gid,p[:2],radius): continue
+                if all(gap(shape+p[:2],o)>=.012 for o in others): result.append(p)
+        if len(result) > 12:
+            # Release planning tries every spot: keep an even spread, not hundreds of neighbours.
+            result=[result[i] for i in np.linspace(0,len(result)-1,12).astype(int)]
     if not result: raise RuntimeError('No clear supported placement inside '+role)
     if role.endswith('_basket'):
         # Pack from one side; a centered first item can block both remaining

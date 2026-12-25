@@ -1251,6 +1251,66 @@ class TableReorder(TableTransfer):
         self.rebuild_loaded_planner()
         return True
 
+    def angled_back_out(self):
+        """Turn a little, then reverse to a pose where the loaded robot can turn all the way round.
+
+        v3 2026-12-25: parked in the corner of an L-shaped counter, 26 cm from the stove, a straight reverse stays beside
+        the stove and the turn toward the door is blocked at 30 deg however far it backs (Lunch Orders 1-2, Meeting
+        Room 1). Same probe, limits and base commands as retreat_before_loaded_tuck."""
+        start = self.base_pose().copy()
+        base = [self.model.jnt_qposadr[self.model.joint(NS+n).id] for n in self.profile.base_joints[:3]]
+        address = self.model.jnt_qposadr[self.model.joint(self.object_joint).id]
+        initial, probe = self.data.qpos.copy(), mujoco.MjData(self.model)
+        held = Rotation.from_quat(initial[address+3:address+7], scalar_first=True)
+        offset = initial[address:address+3] - [*start[:2], 0.]
+        def clear(pose):
+            turned = Rotation.from_euler('z', pose[2]-start[2])
+            probe.qpos[:] = initial
+            probe.qpos[base] = pose
+            probe.qpos[address:address+3] = turned.apply(offset) + [*pose[:2], 0.]
+            probe.qpos[address+3:address+7] = (turned*held).as_quat(scalar_first=True)
+            forward_collision(self.model, probe)
+            return self.navigation_penetration(probe, True) <= 0 and self.robot_self_penetration(probe) <= .0005
+        def swept(a, b):
+            n = max(2, int(np.ceil(np.linalg.norm(b[:2]-a[:2])/.01)), int(np.ceil(abs(b[2]-a[2])/np.radians(1.5))))
+            return all(clear(a + u*(b-a)) for u in np.linspace(0., 1., n+1))
+        spin = np.radians(np.arange(5, 360, 5))
+        if all(clear(start + [0., 0., k]) for k in spin):
+            return False                                  # room to turn already: the route is blocked elsewhere
+        found = None
+        turns = [t for t in (sign*np.radians(k) for k in (10, 20, 30, 40) for sign in (-1, 1))
+                 if swept(start, start + [0., 0., t])]
+        for distance in (.2, .3, .4, .5, .6, .7, .8):
+            for turn in turns:
+                aimed = start + [0., 0., turn]
+                out = aimed - [distance*np.cos(aimed[2]), distance*np.sin(aimed[2]), 0.]
+                if (swept(aimed, out) and all(clear(out + [0., 0., k]) for k in spin)):
+                    found = aimed, out
+                    break
+            if found:
+                break
+        self.record(angled_back_out=None if found is None else dict(
+            turn_deg=float(np.degrees(found[0][2]-start[2])), reverse_m=float(distance)),
+            angled_back_out_clear_turns=len(turns))
+        if found is None:
+            return False
+        self.stage = 'back base away from table before loaded tuck'
+        for a, b in ((start, found[0]), found):
+            duration = max(2., 1.875*np.linalg.norm(b[:2]-a[:2])/.08, 1.875*abs(b[2]-a[2])/.3)
+            for u in np.linspace(0., 1., int(np.ceil(duration/.04))+1)[1:]:
+                command = a + (10*u**3 - 15*u**4 + 6*u**5)*(b-a)
+                for axis, value in zip(('x', 'y', 'theta'), command):
+                    self.data.actuator(NS+f'base_{axis}_act').ctrl[0] = value
+                self.tick(.04)
+                if self.navigation_penetration(self.data, True) > .001:
+                    raise RuntimeError('Physical collision during angled back-out')
+        error = float(np.linalg.norm(self.base_pose()[:2]-found[1][:2]))
+        self.record(angled_back_out_endpoint_error_m=error)
+        if error > .02:
+            raise RuntimeError('Base did not track angled back-out')
+        self.rebuild_loaded_planner()
+        return True
+
     def lift_loaded_clear(self):
         """Lift the held object straight up (local IK); contact may only shrink."""
         names = list(self.planner.names)
@@ -1547,6 +1607,14 @@ class TableReorder(TableTransfer):
                 distance = candidate
                 break
         if distance is None:
+            probe.qpos[:] = self.data.qpos
+            forward_collision(self.model, probe)
+            touch = max(self.navigation_penetration(probe, True), self.robot_self_penetration(probe))
+            self.record(loaded_start_planner_gap_m=float(gap), loaded_start_mesh_penetration_m=float(touch))
+            if touch <= .0005:
+                # v3 2026-12-25: only the planner's padded payload overlaps here (wide Bowl_12 over a basket, Dish
+                # Return 2). Every arm motion that follows is still planned and checked against the real meshes.
+                return
             raise RuntimeError('No swept-clear retreat from loaded planner start collision')
         self.stage = 'back base away for loaded arm planning clearance'
         end = start + distance*direction
@@ -1840,6 +1908,7 @@ class TableReorder(TableTransfer):
         # maximum feedback budget, not an added fixed pause.
         settle_released_object(self, 2. if getattr(self, 'adaptive_motion_settling', False) else 1.)
         self.planner.detach_block(); self.attached = False
+        self.lower_hand_off_released_object()
         # Commit placement from physical evidence before moving the empty hand.
         # Later retreat details must not turn a supported placement into a false
         # manipulation failure.
@@ -1890,6 +1959,48 @@ class TableReorder(TableTransfer):
             else:
                 self.tuck_after_placement()
         self.report['success'] = True
+
+    def lower_hand_off_released_object(self):
+        """2026-12-25: a cup that flares wider than the fully open gripper drops into the pads and hangs there, or is
+        lifted off again by the withdrawal (Workshop Reset 0, Art Supplies 1). Only if the open pads still carry it:
+        follow it down until it stands free, then leave level along the hand axis."""
+        if self.embodiment.profile.adaptive_grasp_aperture or not self.contacts():
+            return
+        lowered = 0.
+        try:
+            for _ in range(4):
+                pose = self.tcp().copy(); pose[2, 3] -= .01
+                stage = 'lower open hand off released object'
+                # Plan past the released cup itself: the pads already touch it, and it slides out of them as they go
+                # down (the planner refused with 1.09 mm, Workshop Reset 0). Physics and its checks keep the contact.
+                own = [g for g in range(self.model.ngeom) if self.model.geom_bodyid[g] in self.bread_bids]
+                kept = self.model.geom_contype[own].copy(), self.model.geom_conaffinity[own].copy()
+                try:
+                    self.model.geom_contype[own] = self.model.geom_conaffinity[own] = 0
+                    path = self.plan_contact_path(stage, pose)
+                finally:
+                    self.model.geom_contype[own], self.model.geom_conaffinity[own] = kept
+                self.mesh_contact_move(stage, pose, path=path)
+                lowered += .01
+                settle_released_object(self, .5)
+                if not self.contacts():
+                    break
+            stage = 'leave released object along the hand axis'
+            for back in (.10, .085, .07, .055):
+                pose = self.tcp().copy(); pose[:3, 3] -= back * pose[:3, 2]
+                try:
+                    path = self.plan_contact_path(stage, pose)
+                    break
+                except RuntimeError:
+                    # Out of reach by a few mm at 10 cm: the withdrawal then lifted the freed cup again (Soup Station 2).
+                    if back == .055:
+                        raise
+            self.mesh_contact_move(stage, pose, path=path)
+            self.record(hand_left_object_m=back)
+            settle_released_object(self, 1.)
+            self.record(hand_lowered_off_object_m=lowered)
+        except RuntimeError as exc:
+            self.record(hand_lowered_off_object_m=lowered, hand_lowering_stopped=str(exc))
 
     def transfer(self, move):
         self.select_object(move.object_name)

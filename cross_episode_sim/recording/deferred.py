@@ -28,7 +28,9 @@ class StateVideoRecorder:
             if not shared.exists():mujoco.mj_saveModel(model,str(shared),None)
             import os
             os.link(shared,self.output/'model.mjb')
-        else:mujoco.mj_saveModel(model,str(self.output/'model.mjb'),None)
+        else:
+            from cross_episode_sim.runtime.artifacts import save_shared_model
+            save_shared_model(model,self.output/'model.mjb')
         self.file=h5py.File(self.output/'states.h5','w')
         n=len(self.buffer)
         self.states=self.file.create_dataset('states',(0,n),maxshape=(None,n),chunks=(64,n),dtype='f8')
