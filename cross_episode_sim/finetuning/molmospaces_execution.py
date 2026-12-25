@@ -14,6 +14,16 @@ class MolmoSpacesController:
     backend = 'molmospaces'
     supported_action_spaces = ('absolute_joint_position', 'joint_delta', 'joint_target_delta', 'joint_target_velocity')
 
+    def __new__(cls, model, *args, **kwargs):
+        # Robot class by model (2026-12-14): a LinearBot scene gets the LinearBot controller with the same contract,
+        # so every existing MolmoSpacesController(model, data) caller drives either robot. Franka path unchanged.
+        if cls is MolmoSpacesController:
+            from cross_episode_sim.sensors.onboard import _is_linearbot
+            if _is_linearbot(model):
+                from cross_episode_sim.control.linearbot_controller import LinearBotController
+                return LinearBotController(model, *args, **kwargs)
+        return super().__new__(cls)
+
     def __init__(self, model, data, *, configuration=DEFAULT_CONFIG, action_space="absolute_joint_position", native_action_noise=False, dt=.02):
         from molmo_spaces.controllers.joint_pos import JointPosController
         from molmo_spaces.robots.robot_views.mobile_franka_droid_view import MobileFrankaDroidRobotView

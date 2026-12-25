@@ -23,7 +23,16 @@ class OnboardBaseActuator:
         # Aperture does not encode grasp intent: a closed gripper holding a
         # wide object can still exceed the upstream is_open threshold. Retain
         # the actual command instead of recomputing binary intent from width.
-        self.hold={g:(self.controller.robot_view.get_move_group(g).ctrl if g=='gripper' else self.controller.robot_view.get_move_group(g).noop_ctrl).copy() for g in ('base','arm','gripper')}
+        # LinearBot (2026-12-23) also has a left arm, left gripper and lift: hold them too. Left out, the controller
+        # reset the left gripper's command to its finger position, which ends the squeeze -- a bowl held in the left
+        # hand slid out within 1 s of the set-table carry. Franka has only base/arm/gripper (unchanged).
+        groups=('base','arm','gripper')+tuple(g for g in ('left_arm','left_gripper','lift') if g in getattr(self.controller.robot_view,'groups',{}))
+        self.hold={g:(self.controller.robot_view.get_move_group(g).ctrl if g.endswith('gripper') else self.controller.robot_view.get_move_group(g).noop_ctrl).copy() for g in groups}
+        if 'left_gripper' in groups:
+            # LinearBot's gripper and lift move groups report positions as 'ctrl': keep the issued actuator commands
+            # (a closed hand squeezes with command 0.0 while its fingers rest at -0.011 on a bowl rim)
+            for g,act in (('gripper','robot_0/joint7_R_act'),('left_gripper','robot_0/joint7_L_act'),('lift','robot_0/lift_joint_act')):
+                self.hold[g]=np.array([float(data.actuator(act).ctrl[0])])
         self.qids=[model.joint('robot_0/'+n).qposadr[0] for n in ('base_x','base_y','base_theta')]
         self.target=np.asarray(data.qpos[self.qids]).copy()
         self.was_moving=False
@@ -52,14 +61,15 @@ class OnboardBaseActuator:
             arm=self.controller.robot_view.get_move_group('arm').joint_pos
             if guard is not None and not guard(forward,yaw,dt):
                 raise RuntimeError('Execution monitor or motion guard rejected base command')
-            if guard is None and not np.allclose(arm,MOBILE_FRANKA.travel_posture,atol=.05):
+            stowed=self.controller.in_travel_posture() if hasattr(self.controller,'in_travel_posture') else np.allclose(arm,MOBILE_FRANKA.travel_posture,atol=.05)
+            if guard is None and not stowed:
                 raise RuntimeError('Motion requires the qualified stowed envelope; no unchecked automatic tuck')
         if forward==0. and lateral==0. and yaw==0.:
             if self.was_moving and not retain_target:self.target=measured.copy()
             if not retain_target:self.was_moving=False
         else:
             # Bounded setpoint lead; tracking discrepancy cannot accumulate forever.
-            heading=measured[2]
+            heading=measured[2]-getattr(self.controller,'heading_offset',0.)  # LinearBot front is base -y
             self.was_moving=True
             self.target[:2]+=dt*np.array([forward*np.cos(heading)-lateral*np.sin(heading),forward*np.sin(heading)+lateral*np.cos(heading)])
             self.target[:2]=np.clip(self.target[:2],measured[:2]-.08,measured[:2]+.08)

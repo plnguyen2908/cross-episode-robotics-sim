@@ -93,6 +93,11 @@ class StationExplorer(SemanticNavigator):
         if self.stage=='kitchen_scan' and not self.terminal:
             return self._scan_kitchen(packet,tracking,now)
         command=super().step(packet,tracking,now)
+        # HouseExplorationConfig.route_rechecks (off by default): a confirmed table the map cannot reach sends
+        # exploration back along the robot's own trail to look again.
+        if (self.stage=='dining table' and self.explorer.config.route_rechecks and self.targets.targets
+                and self.probe_failures.get(self.targets.targets[0].track_id)=='target_not_reachable_yet'):
+            self.explorer.recheck_target=np.asarray(self.targets.targets[0].position[:2],float)
         if command['status']=='at_target_standoff':
             if self.stage=='kitchen':return self._at_kitchen(tracking,now)
             self.terminal='stations_explored'

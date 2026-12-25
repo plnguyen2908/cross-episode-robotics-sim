@@ -615,6 +615,8 @@ Machine-local `runs/` links in engineering notes are not portable GitHub assets.
 
 ## LinearBot in household scenes
 
+To run LinearBot from its own cameras (explore, drive, pick with both hands, place), see [LinearBot with onboard sensors only](docs/linearbot_sensor_skills.md).
+
 Select `robot="linearbot"` in `cross_episode_sim.controller.house_scene.make_house` to spawn the dual-arm YAM robot with its lift, grippers and holonomic base. The loader downloads an immutable revision of the [private LinearBot asset dataset](https://huggingface.co/datasets/plnguyen2908/linearbot-assets) into the Hugging Face cache on first use. Use an account with read access. You can also point `CES_LINEARBOT_DIR` directly at an unpacked folder containing `linearbot_holobase.xml` and `assets/`.
 
 From the project simulation environment, with the [data bundle](scripts/install_data.py) installed for the breakfast house:

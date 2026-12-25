@@ -130,6 +130,10 @@ class RGBDMapper:
         status='tracking'
         if self.tracker is not None:
             self.tracker.refine_weak=self.refine_weak;self.tracker.bound_bridges=self.bound_bridges
+            self.tracker.max_relocalization_offset=getattr(self,'max_relocalization_offset',None)
+            self.tracker.relocalization_offset_per_meter=getattr(self,'relocalization_offset_per_meter',0.)
+            self.tracker.bridge_yaw_from_command=getattr(self,'bridge_yaw_from_command',False)
+            self.tracker.bridge_translation_from_command=getattr(self,'bridge_translation_from_command',False)
             event_count=len(self.tracker.keys.events)
             if getattr(self,'_precision_reference',None) is not None:
                 estimate,n,rmse,status=self._precision_update(camera.rgb,depth)

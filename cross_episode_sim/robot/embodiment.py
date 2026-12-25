@@ -463,3 +463,10 @@ def register_embodiment(name, implementation):
     if name in _REGISTRY:
         raise KeyError(f'robot embodiment {name!r} is already registered')
     _REGISTRY[name] = implementation
+
+
+# LinearBot (2026-12-14): a second robot class for the sensor stack; imported here so embodiment_for('linearbot')
+# works without callers importing it. Placed after the registry: linearbot_embodiment imports RobotEmbodiment.
+from cross_episode_sim.robot.linearbot_embodiment import LinearBotEmbodiment  # noqa: E402
+
+_REGISTRY['linearbot'] = LinearBotEmbodiment

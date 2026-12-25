@@ -14,8 +14,11 @@ from ..perception.visual_targets import VisualTargetMap
 from .object_view import visible_object_heading
 
 
-def astar_observed(free, start, goal):
-    """Eight-connected A* over observed free cells, without diagonal cuts."""
+def astar_observed(free, start, goal, penalty=None):
+    """Eight-connected A* over observed free cells, without diagonal cuts.
+
+    penalty: optional extra cost per cell of travel (>= 0), e.g. for riding the minimum clearance.
+    """
     if not free[start] or not free[goal]:return []
     queue=[(math.dist(start,goal),0.,start)];cost={start:0.};parent={}
     while queue:
@@ -29,7 +32,7 @@ def astar_observed(free, start, goal):
             nxt=node[0]+dr,node[1]+dc
             if not(0<=nxt[0]<free.shape[0] and 0<=nxt[1]<free.shape[1]) or not free[nxt]:continue
             if dr and dc and not(free[node[0]+dr,node[1]] and free[node[0],node[1]+dc]):continue
-            ng=g+math.hypot(dr,dc)
+            ng=g+math.hypot(dr,dc)*(1. if penalty is None else 1.+float(penalty[nxt]))
             if ng>=cost.get(nxt,float('inf')):continue
             cost[nxt]=ng;parent[nxt]=node;heapq.heappush(queue,(ng+math.dist(nxt,goal),ng,nxt))
     return []
@@ -152,7 +155,9 @@ class SemanticNavigator:
         if self.terminal:return self.follower._stop(self.terminal)
         if now-self.started>=self.follower.config.max_seconds:
             self.terminal='budget_exhausted';return self.follower._stop(self.terminal)
-        if not tracking.accepted:return self.follower._stop('tracking_lost')
+        if not tracking.accepted:
+            if self.mode=='explore' and hasattr(self.explorer,'note_tracking_lost'):self.explorer.note_tracking_lost(now)
+            return self.follower._stop('tracking_lost')
         if not 0<=now-packet.timestamp<=self.follower.config.sensor_timeout:return self.follower._stop('stale_observation')
         if not np.allclose(packet.arm.position,self.follower.config.arm_posture,atol=.05):return self.follower._stop('arm_not_stowed')
         self.observe(packet,tracking)

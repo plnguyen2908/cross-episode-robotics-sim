@@ -163,8 +163,47 @@ LINEARBOT = RobotProfile(
 )
 
 
+def _linearbot_arm(side):
+    """One LinearBot arm as a single-arm profile (2026-12-14, LinearBot sensor port).
+
+    LinearBot has two identical 6-DoF YAM arms on one lift; RobotProfile describes one arm, so each side gets its own
+    profile and LinearBotEmbodiment holds both. The lift is the shared torso joint. The head camera (top_cam) rides
+    on the lift (user decision 2026-12-14: native camera, navigate at the travel lift height).
+    """
+    s = side[0].upper()
+    return RobotProfile(
+        name=f"linearbot_{side}",
+        namespace="robot_0/",
+        base_joints=("base_x", "base_y", "base_theta"),
+        base_actuators=("base_x_act", "base_y_act", "base_theta_act"),
+        arm_joints=tuple(f"joint{i}_{s}" for i in range(1, 7)),
+        arm_actuators=tuple(f"joint{i}_{s}_act" for i in range(1, 7)),
+        torso_joints=("lift_joint",),
+        torso_actuators=("lift_joint_act",),
+        head_camera="top_cam",
+        tcp_site=f"grasp_site_{s}",
+        gripper_actuator=f"joint7_{s}_act",
+        finger_bodies=(f"tip_left_{s}", f"tip_right_{s}"),
+        # Two slide fingers per hand (joint7/joint8), -0.0475 m = fully open, 0 = closed.
+        gripper_open=-0.0475,
+        gripper_close=0.0,
+        gripper_stroke_m=0.095,
+        travel_posture=(0.0,) * 6,
+        curobo_config="linearbot_custom_lockL.yml" if side == "right" else "linearbot_custom_lockR.yml",
+        notes="LinearBot (i2RT YAM arms, linear grippers, lift, holonomic base); travel lift height 0.49 m.",
+    )
+
+
+LINEARBOT_RIGHT = _linearbot_arm("right")
+LINEARBOT_LEFT = _linearbot_arm("left")
+LINEARBOT_TRAVEL_LIFT_M = 0.49
+# LinearBot's front (head camera, arms) is the base's -y axis. The sensor stack's base frame has +x forward, so for
+# LinearBot it is the base body rotated +90 deg about z: base_theta = front heading + pi/2.
+LINEARBOT_FRONT_YAW_OFFSET = 1.5707963267948966
+
+
 PROFILES = {profile.name: profile
-            for profile in (RBY1M, MOBILE_FRANKA, FRANKA_TIDYBOT, LINEARBOT)}
+            for profile in (RBY1M, MOBILE_FRANKA, FRANKA_TIDYBOT, LINEARBOT, LINEARBOT_RIGHT, LINEARBOT_LEFT)}
 
 
 def profile_for(name: str) -> RobotProfile:

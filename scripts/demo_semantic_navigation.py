@@ -8,7 +8,7 @@ from contextlib import nullcontext
 import cv2
 import numpy as np
 from tqdm import tqdm
-from cross_episode_sim.runtime.episode import episode_sensors as OnboardSensorInterface,load_checkpoint
+from cross_episode_sim.runtime.episode import episode_sensors as OnboardSensorInterface,load_checkpoint,current_runtime
 from cross_episode_sim.slam import create_mapper
 from cross_episode_sim.mapping.hydra_mapping import HydraFrameWriter
 from cross_episode_sim.control.onboard_base import OnboardBaseActuator
@@ -17,6 +17,11 @@ from cross_episode_sim.navigation.house_exploration import HouseExplorationConfi
 from cross_episode_sim.navigation.semantic_navigation import SemanticNavigator
 from cross_episode_sim.perception.point_masks import PointMaskDetector
 from scripts.demo_local_scan import setup,ContactAudit,plot_grid
+
+
+def mujoco_has_joint(model,name):
+    import mujoco
+    return mujoco.mj_name2id(model,mujoco.mjtObj.mjOBJ_JOINT,name)>=0
 
 
 def main(*, docking_factory=None, pointing_factory=None):
@@ -89,7 +94,21 @@ def main(*, docking_factory=None, pointing_factory=None):
     private_initial[:3,:3]=data.xmat[private_bid].reshape(3,3).copy();private_initial[:3,3]=data.xpos[private_bid].copy()
     base=OnboardBaseActuator(model,data);audit=ContactAudit(model)
     if a.fixed_map and not a.continuation:raise ValueError('--fixed-map requires --continuation')
-    slam=create_mapper(fuse_dense=False);grid=ObservedNavigationMap(MapConfig(extent_m=12.,resolution=a.map_resolution,height_resolution=a.map_resolution,pixel_stride=4 if a.map_resolution<.1 else 6));config=HouseExplorationConfig(max_seconds=a.seconds)
+    # Robot class by model (2026-12-21): v8 LinearBot travels with both YAM arms tucked (zeros) at the travel lift.
+    # In-place turns sweep 0.65 m from the base joint (tucked arm corners at x 0.47, |y| 0.45); the mast + nav camera
+    # top is 2.08 m. Franka keeps its own defaults.
+    linearbot=mujoco_has_joint(model,'robot_0/lift_joint')
+    robot=dict(robot_height=2.10,robot_radius=.56) if linearbot else {}
+    slam=create_mapper(fuse_dense=False)
+    # LinearBot centre clearance .52 (tucked half-width .37, radius .545): .67 cut the dining doorway (~.65) in e10_st29;
+    # .60 still split e15_st29's map, where 0.35 m pose drift narrowed doorways (live depth guard stays at .56+.04).
+    if linearbot:slam.max_relocalization_offset=.5;slam.relocalization_offset_per_meter=0.;slam.bridge_yaw_from_command=True   # see HybridRGBDTracker
+    # lbsensor20: .1/m let a wrong 2.16 m relocalization through after 30 m (e32_st29, 262 s). With commanded-yaw bridging the
+    # true drift stayed <=.2 m over 30+ m (e30/e31/e32), so .02/m (1.1 m at 30 m) keeps a 5x margin.
+    # lbsensor21: .02/m still accepted a wrong 1.03 m jump in the e32 replay (264.9 s); 0/m kept max error .04 m (6 correct
+    # relocalizations accepted, 17 wrong refused). No passing yaw-fixed run (e30/e31/e33/e35) needed a correction >.1 m.
+    grid=ObservedNavigationMap(MapConfig(extent_m=12.,resolution=a.map_resolution,height_resolution=a.map_resolution,pixel_stride=4 if a.map_resolution<.1 else 6,**robot))
+    config=HouseExplorationConfig(max_seconds=a.seconds,arm_posture=(0.,)*6,footprint_radius=.56,center_clearance=.52,leave_depth_margin=True,scan_reanchor_after_loss=True,scan_radius=.55,scan_height=2.1,scan_blank_arc_losses=2,travel_blank_heading_losses=2,route_rechecks=3,skip_blocked_scans=True) if linearbot else HouseExplorationConfig(max_seconds=a.seconds)
     if a.continuation:
         from cross_episode_sim.navigation.map_continuation import restore_observed_map
         restore_observed_map(grid,a.continuation)
@@ -149,6 +168,7 @@ def main(*, docking_factory=None, pointing_factory=None):
         from cross_episode_sim.mapping.furniture import FurnitureMap
         from cross_episode_sim.perception.molmo_pointing import MolmoPointer
         furniture=FurnitureMap(MolmoPointer(device=a.record_furniture_device),detector.segmenter,memory.get('furniture',[]))
+        if linearbot:furniture.distinct_station_radius=1.;furniture.confirm_radius=.75   # see FurnitureMap
     if a.station_exploration:
         from cross_episode_sim.navigation.station_exploration import StationExplorer
         policy=StationExplorer(grid,furniture,explorer,config,a.preferred_distance)
@@ -156,8 +176,11 @@ def main(*, docking_factory=None, pointing_factory=None):
     start=float(data.time);wall=time.monotonic();truth=[];last_status=None;last_saved_detection=None
     # A fresh tracker has no map and needs a first view; a continuation resumes
     # one and only looks back for a stored view after losing tracking.
-    from cross_episode_sim.navigation.startup_look import StartupLook
-    startup_look=StartupLook(tracked=bool(a.continuation))
+    from cross_episode_sim.navigation.startup_look import StartupLook,StartupLookConfig
+    if linearbot:   # its stowed-posture check is the robot's own (6-joint LinearBot arm), 2026-12-21
+        from cross_episode_sim.navigation.local_scan import ScanConfig
+        startup_look=StartupLook(StartupLookConfig(max_recoveries=24),scan=ScanConfig(stowed_arm=config.arm_posture,reanchor_after_loss=config.scan_reanchor_after_loss,radius=config.scan_radius,height=config.scan_height),tracked=bool(a.continuation))
+    else:startup_look=StartupLook(tracked=bool(a.continuation))
     from cross_episode_sim.navigation.cabinet_survey import CabinetSurvey
     survey=CabinetSurvey(a.target) if (CabinetSurvey.applies(a.target) and getattr(motion_policy,'pointing',None) is not None and not a.no_cabinet_survey) else None
     (a.output/'detections').mkdir()
@@ -190,6 +213,9 @@ def main(*, docking_factory=None, pointing_factory=None):
                 # replaces them with the memory's map and semantics (they start only if the memory fails)
                 if not a.fixed_map and not memory_scan:
                     grid.update(packet.cameras['navigation'],tracking);grid.update_support(packet.cameras['wrist'],tracking)
+                    # LinearBot (2026-12-21): the 2 m nav camera sees no floor within ~1.7 m; the lift's head camera (70 deg down)
+                    # measures the near floor (floor endpoints only, as the wrist view does). Without it no start could depart.
+                    if linearbot and 'head' in packet.cameras:grid.update_support(packet.cameras['head'],tracking)
                 if survey_rooms is not None and not memory_scan:survey_rooms.update(packet,tracking,[])
                 if furniture is not None and not memory_scan:furniture.observe(packet,tracking)
             if survey is not None and not survey.done and tick%5==0:
@@ -214,6 +240,9 @@ def main(*, docking_factory=None, pointing_factory=None):
                         hydra_frames.update(packet.cameras['navigation'],tracking,policy.last_detections.get('navigation',[]),packet.timestamp)
                 if command['status']!=last_status or tick%250==0:tqdm.write(json.dumps(row));last_status=command['status']
             base.step(command['forward'],command['yaw'],diagnostic_observer=audit.observe)
+            # LinearBot (2026-12-21): issued commands bound the SLAM odometry bridge when no pipeline runtime relays them
+            # (an in-place turn facing a blank wall read as 0.9 m of travel without it).
+            if linearbot and current_runtime() is None:slam.record_control(command['forward'],command['yaw'],.02)
             if motion_policy.terminal and base.stationary():break
     if relocalization is not None and not relocalization.done:
         relocalization.finish('exploration_ended_before_full_turn');relocalization.save(a.output)

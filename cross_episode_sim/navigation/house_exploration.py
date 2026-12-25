@@ -6,6 +6,7 @@ planning layer is observed floor + a separately recorded ego support prior;
 """
 from dataclasses import dataclass
 import heapq
+import json
 import math
 import numpy as np
 from scipy.ndimage import binary_dilation, distance_transform_edt, label
@@ -17,6 +18,27 @@ from .local_scan import LocalScanSkill, ScanConfig
 class HouseExplorationConfig:
     # Expected retained posture only; physical base bridge still requires swept clearance.
     arm_posture: tuple = ScanConfig().stowed_arm
+    scan_reanchor_after_loss: bool = False   # see ScanConfig.reanchor_after_loss (LinearBot)
+    # Already inside the live-depth margin: still allow what brings no point closer (LinearBot). At 0.596 m from a point with a
+    # 0.60 m margin every command was refused, turning in place too, for the rest of the exploration (two3r196c1).
+    leave_depth_margin: bool = False
+    scan_radius: float = ScanConfig().radius   # in-place turn envelope; LinearBot sweeps 0.545 m and is 2.08 m tall
+    scan_height: float = ScanConfig().height
+    scan_blank_arc_losses: int = 0   # see ScanConfig.blank_arc_losses (LinearBot)
+    # Off (0) by default. Travel gives up its goal after this many tracking losses at one heading (within 15 deg):
+    # turning toward it crosses a featureless wall the tracker cannot follow (e9_st29 lost tracking 10 times turning
+    # toward one frontier). The goal joins failed_goals and the next frontier is chosen.
+    travel_blank_heading_losses: int = 0
+    # Off (0) by default. With a recheck target set (StationExplorer: a confirmed station the map cannot reach),
+    # up to this many travel goals go back to where the robot's own earlier trail stops being reachable, and scan
+    # there. Map cells marked while the pose had drifted can close a doorway the robot drove through (e15_st29:
+    # 0.35 m drift painted the dining doorway shut from 4 m away); only fresh depth rays clear them.
+    route_rechecks: int = 0
+    # Off by default. A frontier scan whose turn envelope holds an obstacle (a doorway at the planning clearance)
+    # is skipped instead of ending exploration: the spot joins failed_goals and travel continues (e23_st40,
+    # LinearBot center_clearance .52 < scan radius + margin .61).
+    # Also a scan that runs out of time after a tracking loss (e26_st30 lost tracking mid-scan, 30 s budget).
+    skip_blocked_scans: bool = False
     max_seconds: float = 600.
     footprint_radius: float = .45
     center_clearance: float = .56
@@ -52,12 +74,13 @@ def reachable_paths(free,start,clearance):
 class HouseExplorer:
     def __init__(self,grid,config=HouseExplorationConfig()):
         self.grid=grid;self.config=config;self.support=np.zeros(grid.floor_views.shape,bool);self.support_origin=grid.origin.copy()
-        self.scanner=LocalScanSkill(ScanConfig(stowed_arm=self.config.arm_posture));self.phase='scan';self.scan_locations=[];self.failed_goals=[]
+        self.scanner=LocalScanSkill(ScanConfig(stowed_arm=self.config.arm_posture,reanchor_after_loss=self.config.scan_reanchor_after_loss,radius=self.config.scan_radius,height=self.config.scan_height,blank_arc_losses=self.config.scan_blank_arc_losses));self.phase='scan';self.scan_locations=[];self.failed_goals=[]
         self.path=[];self.goal=None;self.velocity=np.zeros(2);self.last_time=None;self.started=None
         self.last_sensor=None;self.last_plan=-np.inf;self.events=[];self.terminal=None
         self.last_progress=None;self.progress_time=0.;self.free=None;self.obstacles=None;self.near_points=np.empty((0,3))
         self.turn_recovery_active=False
         self.frontier_priority=None;self.goal_leaves_covered_room=False
+        self.recheck_target=None;self.rechecks=[];self.trail=[]
         self.scans=0;self.plans=0;self.traveled=0.;self.previous_xy=None;self.stop_detail=None
         self.clearance=None;self.in_margin=False;self.escaping=False;self.escape_goal=None;self.escape_clearance=None;self.escape_started=None
         self.failed_escapes=[];self.escape_ref=None;self.escape_best=np.inf;self.escape_strikes=0
@@ -200,8 +223,38 @@ class HouseExplorer:
             if not(0<=cell[0]<self.free.shape[0] and 0<=cell[1]<self.free.shape[1] and self.free[cell]):return False
         return True
 
+    def _plan_recheck(self,xy,now):
+        """Route to the reachable end of the robot's own trail toward recheck_target (route_rechecks)."""
+        distance,_=self.layers(xy);costs,parents=reachable_paths(self.free,self.cell(xy),distance)
+        if not np.isfinite(costs).any() or len(self.trail)<2:return False
+        trail=np.asarray(self.trail)
+        reach=np.array([0<=c[0]<costs.shape[0] and 0<=c[1]<costs.shape[1] and np.isfinite(costs[c]) for c in map(self.cell,trail)])
+        # consecutive trail points where reachability flips: the old route crosses something the map now blocks
+        flips=[(i,i+1) if reach[i] else (i+1,i) for i in range(len(trail)-1) if reach[i]!=reach[i+1]]
+        flips=[(a,b) for a,b in flips if not any(np.linalg.norm(trail[a]-p)<.5 for p in self.rechecks)]
+        if not flips:return False
+        a,b=min(flips,key=lambda f:np.linalg.norm(trail[f[1]]-self.recheck_target))
+        nodes=np.argwhere(np.isfinite(costs));points=self.world(nodes)
+        j=int(np.argmin(np.linalg.norm(points-trail[a],axis=1)))
+        self.rechecks.append(trail[a].copy())
+        node=tuple(nodes[j]);self.goal=points[j];path=[node]
+        while node in parents:node=parents[node];path.append(node)
+        remaining=list(self.world(path[::-1]));simplified=[xy.copy()]
+        while remaining:
+            k=len(remaining)-1
+            while k>=0 and not self._line_free(simplified[-1],remaining[k]):k-=1
+            if k<0:return False
+            simplified.append(remaining[k]);remaining=remaining[k+1:]
+        self.path=list(simplified[1:])
+        self.events.append(dict(time=now,event='route_recheck',goal=self.goal.tolist(),blocked_trail_point=trail[b].tolist()))
+        print(json.dumps(self.events[-1]),flush=True)
+        self.last_progress=xy.copy();self.progress_time=now
+        return True
+
     def _plan(self,xy,now):
         self.goal_leaves_covered_room=False
+        if (self.config.route_rechecks and self.recheck_target is not None and len(self.rechecks)<self.config.route_rechecks
+                and self._plan_recheck(xy,now)):return None
         old_goal=None if self.goal is None else self.goal.copy()
         distance,frontier=self.layers(xy);costs,parents=reachable_paths(self.free,self.cell(xy),distance)
         nodes=np.argwhere(np.isfinite(costs));self.last_plan=now;self.plans+=1
@@ -252,20 +305,41 @@ class HouseExplorer:
         self.path=[];self.goal=None;self.last_time=now;self.velocity=np.zeros(2);self.escaping=False;self.escape_goal=None
         # A scan sums yaw between consecutive observations against its own
         # clock. One interrupted elsewhere has to start over at this pose.
-        if self.phase=='scan':self.scanner=LocalScanSkill(ScanConfig(stowed_arm=self.config.arm_posture))
+        if self.phase=='scan':self.scanner=LocalScanSkill(ScanConfig(stowed_arm=self.config.arm_posture,reanchor_after_loss=self.config.scan_reanchor_after_loss,radius=self.config.scan_radius,height=self.config.scan_height,blank_arc_losses=self.config.scan_blank_arc_losses))
 
     def _stop(self,status):
         self.velocity[:]=0;return dict(status=status,forward=0.,yaw=0.,scans=self.scans,plans=self.plans)
+
+    def note_tracking_lost(self,now):
+        """Count a travel tracking loss at the last accepted heading (travel_blank_heading_losses; off by default).
+
+        Callers that stop on lost tracking before stepping the explorer (SemanticNavigator) report it here.
+        """
+        if not (self.config.travel_blank_heading_losses and self.phase=='travel' and self.goal is not None
+                and getattr(self,'accepted_yaw',None) is not None):return
+        lost_at=self.accepted_yaw;self.accepted_yaw=None   # one loss per accepted stretch
+        if getattr(self,'loss_goal',None) is None or np.linalg.norm(self.loss_goal-self.goal)>.4:
+            self.loss_goal=self.goal.copy();self.travel_losses=[]
+        same=[a for a in self.travel_losses if abs(math.atan2(math.sin(a-lost_at),math.cos(a-lost_at)))<math.radians(15)]
+        self.travel_losses.append(lost_at)
+        if len(same)+1>=self.config.travel_blank_heading_losses:
+            self.events.append(dict(time=now,event='travel_blank_heading',heading=lost_at,losses=len(same)+1,goal=self.goal.tolist()))
+            print(json.dumps(self.events[-1]),flush=True)
+            self.failed_goals.append(self.goal.copy());self.path=[];self.goal=None;self.loss_goal=None;self.travel_losses=[]
 
     def step(self,packet,tracking,now):
         dt=.02 if self.last_time is None else now-self.last_time;self.last_time=now
         if self.started is None:self.started=now
         if self.terminal:return self._stop(self.terminal)
         if now-self.started>=self.config.max_seconds:self.terminal='budget_exhausted';return self._stop(self.terminal)
-        if not tracking.accepted:return self._stop('tracking_lost')
+        if not tracking.accepted:
+            self.note_tracking_lost(now)
+            return self._stop('tracking_lost')
+        self.accepted_yaw=math.atan2(tracking.T_map_base[1,0],tracking.T_map_base[0,0])
         if not 0<=now-packet.timestamp<=self.config.sensor_timeout:return self._stop('stale_observation')
         if not np.allclose(packet.arm.position,self.config.arm_posture,atol=.05):return self._stop('arm_not_stowed')
         pose=tracking.T_map_base;xy=pose[:2,3];yaw=math.atan2(pose[1,0],pose[0,0])
+        if self.config.route_rechecks and (not self.trail or np.linalg.norm(self.trail[-1]-xy)>.2):self.trail.append(xy.copy())
         new=packet.timestamp!=self.last_sensor
         if new:
             self.last_sensor=packet.timestamp;self._depth(packet.cameras['navigation']);self.layers(xy)
@@ -275,13 +349,18 @@ class HouseExplorer:
             decision=self.scanner.step(packet,tracking,now)
             if decision.complete:
                 self.scans+=1;self.scan_locations.append(xy.copy());self.phase='travel';self.path=[]
-                self.events.append(dict(time=now,event='scan_complete',position=xy.tolist()))
+                self.events.append(dict(time=now,event='scan_complete',position=xy.tolist(),**({'blank_arc':self.scanner.blank_arc} if getattr(self.scanner,'blank_arc',None) else {})))
                 return self._stop('scan_complete')
+            if self.scanner.terminal in ('obstacle_near_scan_envelope','scan_budget_exhausted') and self.config.skip_blocked_scans:
+                self.failed_goals.append(xy.copy());self.phase='travel';self.path=[];self.goal=None
+                self.events.append(dict(time=now,event='scan_skipped',position=xy.tolist(),reason=self.scanner.terminal))
+                print(json.dumps(dict(time=now,event='scan_skipped',position=xy.tolist())),flush=True)
+                return self._stop('scan_skipped')
             if self.scanner.terminal:
                 self.terminal=decision.status;return self._stop(self.terminal)
             return dict(status='scanning',forward=0.,yaw=decision.yaw_rps,scans=self.scans,plans=self.plans)
         if self.path and not self.escaping and self._lookahead_reached(xy):
-            self.path=[];self.phase='scan';self.scanner=LocalScanSkill(ScanConfig(stowed_arm=self.config.arm_posture))
+            self.path=[];self.phase='scan';self.scanner=LocalScanSkill(ScanConfig(stowed_arm=self.config.arm_posture,reanchor_after_loss=self.config.scan_reanchor_after_loss,radius=self.config.scan_radius,height=self.config.scan_height,blank_arc_losses=self.config.scan_blank_arc_losses))
             return self._stop('arrived_frontier')
         if not self.path:
             # Inside the planning margin the next route is the one back out of it.
@@ -320,7 +399,7 @@ class HouseExplorer:
                 if np.linalg.norm(self.path[0]-xy)>=tolerance:break
             self.path.pop(0)
         if not self.path:
-            self.phase='scan';self.scanner=LocalScanSkill(ScanConfig(stowed_arm=self.config.arm_posture));return self._stop('arrived_frontier')
+            self.phase='scan';self.scanner=LocalScanSkill(ScanConfig(stowed_arm=self.config.arm_posture,reanchor_after_loss=self.config.scan_reanchor_after_loss,radius=self.config.scan_radius,height=self.config.scan_height,blank_arc_losses=self.config.scan_blank_arc_losses));return self._stop('arrived_frontier')
         if not self.escaping:
             if np.linalg.norm(xy-self.last_progress)>.15:self.last_progress=xy.copy();self.progress_time=now
             if now-self.progress_time>15.:
@@ -375,6 +454,9 @@ class HouseExplorer:
             cell=self.cell(p)
             if not(0<=cell[0]<self.free.shape[0] and 0<=cell[1]<self.free.shape[1] and self.free[cell]):
                 self.stop_detail=dict(reason='map_braking_arc',cell=list(cell),position=p.tolist());return False
-            if len(self.near_points) and np.any(np.linalg.norm(self.near_points[:,:2]-local,axis=1)<self.config.footprint_radius+.04):
+            limit=self.config.footprint_radius+.04
+            if self.config.leave_depth_margin and len(self.near_points):
+                limit=min(limit,float(np.linalg.norm(self.near_points[:,:2],axis=1).min())-.002)
+            if len(self.near_points) and np.any(np.linalg.norm(self.near_points[:,:2]-local,axis=1)<limit):
                 radial=np.linalg.norm(self.near_points[:,:2]-local,axis=1);self.stop_detail=dict(reason='depth_braking_arc',distance=float(radial.min()),point=self.near_points[int(radial.argmin())].tolist());return False
         return True

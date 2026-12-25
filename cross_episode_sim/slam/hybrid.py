@@ -11,6 +11,22 @@ class HybridRGBDTracker:
         self.previous_raw=None
         self.bridges=0;self.recovery_candidate=None;self.weak_matches=40;self.refine_weak=True
         self.commanded=None;self.bound_bridges=True
+        # Optional (off by default): a bridged step takes its heading change from the issued yaw command (wheel
+        # odometry stand-in). Frame-to-frame odometry under-reads turns at blank walls: on e29_st32 529 bridged
+        # frames added +53.8 deg of heading error while the issued yaw was within -0.7 deg of the true turn.
+        self.bridge_yaw_from_command=False;self.commanded_yaw=None
+        # Optional (off by default): a bridged step also takes its translation from the issued base command (wheel
+        # odometry stand-in), as for yaw. Facing a dining-room wall, 45 consecutive bridged frames read 0.79 m of a
+        # commanded 1.25 m; the carry stopped 44 cm past its goal with the wrist at the wall (set-table t12, tree 119).
+        self.bridge_translation_from_command=False
+        # Optional (off by default): a relocalization after a loss must lie within this distance plus twice the
+        # translation commanded since the loss. LinearBot turning in place matched a dining-room keyframe from the
+        # living room and jumped 6.8 m (e8_st29, 2026-12-22).
+        self.max_relocalization_offset=None;self.since_loss=np.zeros(2)
+        # The allowance also grows with the path travelled: keyframe tracking drifts with distance, and e13_st40 had
+        # drifted 1.9 m after 30 m, so a fixed bound refused 47 correct relocalizations. e8_st29's wrong jump was
+        # 6.8 m after 17 m (bound .5+.1*17=2.2 m).
+        self.relocalization_offset_per_meter=0.;self.path_length=0.
         self.recovery=recovery
 
     def planar(self,pose):
@@ -24,8 +40,15 @@ class HybridRGBDTracker:
         """Accumulate issued planar base translation since the last frame."""
         if self.commanded is None:self.commanded=np.zeros(2)
         self.commanded+=dt*np.array([forward,lateral])
+        self.commanded_yaw=(self.commanded_yaw or 0.)+dt*float(yaw)
 
-    def bounded(self,pose,commanded):
+    def within_motion(self,pose):
+        """A relocalized pose no farther from the last accepted pose than the base was commanded to move."""
+        before=self.pose@np.linalg.inv(self.mount);after=pose@np.linalg.inv(self.mount)
+        allowed=self.max_relocalization_offset+self.relocalization_offset_per_meter*self.path_length+2*float(np.linalg.norm(self.since_loss))
+        return bool(np.linalg.norm(after[:2,3]-before[:2,3])<=allowed)
+
+    def bounded(self,pose,commanded,commanded_yaw=None):
         """Limit a bridged step to translation the base was commanded to make.
 
         Frame-to-frame odometry cannot observe sliding along a blank wall or
@@ -36,8 +59,12 @@ class HybridRGBDTracker:
         before=self.pose@np.linalg.inv(self.mount);after=pose@np.linalg.inv(self.mount)
         step=before[:2,:2].T@(after[:2,3]-before[:2,3])
         for axis,issued in enumerate(commanded):
+            if self.bridge_translation_from_command:step[axis]=float(issued);continue
             step[axis]=0. if abs(issued)<1e-7 else np.sign(issued)*np.clip(np.sign(issued)*step[axis],0.,2*abs(issued)+.005)
         after[:2,3]=before[:2,3]+before[:2,:2]@step
+        if self.bridge_yaw_from_command and commanded_yaw is not None:
+            yaw=np.arctan2(before[1,0],before[0,0])+commanded_yaw;c,s=np.cos(yaw),np.sin(yaw)
+            after[:2,:2]=[[c,-s],[s,c]]
         return after@self.mount
 
     def depth_disagreement(self,previous_depth,depth,delta):
@@ -90,6 +117,9 @@ class HybridRGBDTracker:
             self.lost=True;self.keys.lost=True;self.keys.recovery_candidate=None;self.recovery_candidate=None
             return None,0.,float('inf'),'insufficient depth'
         commanded,self.commanded=self.commanded,None
+        commanded_yaw,self.commanded_yaw=self.commanded_yaw,None
+        if commanded is not None:self.since_loss+=np.abs(commanded)
+        self.keys.relocalization_gate=None if self.max_relocalization_offset is None else self.within_motion
         pose,n,rmse,status=self.keys.update(rgb,depth)
         if self.refine_weak and pose is not None and status=='tracking' and n<self.weak_matches and self.previous_raw is not None and not self.lost:
             # A few clustered matches fit a noisy pose, and a keyframe added from it
@@ -98,10 +128,12 @@ class HybridRGBDTracker:
             if ok and self.plausible(delta,overlap):
                 matched=self.depth_disagreement(self.previous_raw[1],depth,np.linalg.inv(pose)@self.pose)
                 if self.depth_disagreement(self.previous_raw[1],depth,delta)<.9*matched:
-                    pose=self.bounded(self.planar(self.pose@np.linalg.inv(delta)),commanded);self.keys.refine(pose)
+                    pose=self.bounded(self.planar(self.pose@np.linalg.inv(delta)),commanded,commanded_yaw);self.keys.refine(pose)
                     status='odometry bridge';self.bridges+=1;rmse=float('nan')
         if pose is None and self.lost and self.recovery is not None:
             pose,n,rmse,status=self.recovery.recover(rgb,depth)
+            if pose is not None and self.max_relocalization_offset is not None and not self.within_motion(pose):
+                pose,status=None,'relocalization beyond motion bound'
             if pose is not None:
                 self.keys.accept_odometry(pose,rgb,depth)
                 self.keys.events.append(dict(index=self.keys.index,event='verified learned recovery'))
@@ -110,12 +142,16 @@ class HybridRGBDTracker:
             ok,delta,overlap=self.bridge_delta(self.previous_raw,rgb,depth)
             if not ok or not self.plausible(delta,overlap):
                 self.lost=True;self.keys.lost=True;self.recovery_candidate=None;return None,overlap,float('inf'),'odometry and keyframe tracking lost'
-            pose=self.bounded(self.planar(self.pose@np.linalg.inv(delta)),commanded)
+            pose=self.bounded(self.planar(self.pose@np.linalg.inv(delta)),commanded,commanded_yaw)
             status='odometry bridge'
             self.keys.accept_odometry(pose,rgb,depth);self.bridges+=1
             # Upstream legacy odometry does not report RMSE; do not fabricate it.
             rmse=float('nan');n=0
+        if self.pose is not None:
+            step=(pose@np.linalg.inv(self.mount))[:2,3]-(self.pose@np.linalg.inv(self.mount))[:2,3]
+            self.path_length+=float(np.linalg.norm(step))
         self.pose=pose.copy();self.previous_raw=(rgb.copy(),depth.copy());self.lost=False;self.recovery_candidate=None
+        self.since_loss=np.zeros(2)
         if self.recovery:
             self.recovery.pending=None
             self.recovery.remember(rgb,depth,pose)

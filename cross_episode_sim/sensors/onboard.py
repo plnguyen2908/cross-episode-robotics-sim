@@ -45,6 +45,8 @@ class SensorPacket:
     arm: JointObservation
     gripper: JointObservation
     base_frame: str = 'robot_0/base'
+    # Further proprioception by name (LinearBot: 'lift', 'left_arm', 'left_gripper'); empty for the Franka.
+    extra: dict | None = None
 
 
 def depth_validity(depth, max_depth_m=8.):
@@ -88,6 +90,12 @@ def transform(position, quaternion):
     return T
 
 
+def _is_linearbot(model):
+    try:model.joint('robot_0/lift_joint')
+    except (KeyError,ValueError):return False
+    return mujoco.mj_name2id(model,mujoco.mjtObj.mjOBJ_CAMERA,'robot_0/navigation_cam')<0
+
+
 class OnboardSensorInterface:
     """Own this bridge in the simulator; pass only capture() results to policies.
 
@@ -95,8 +103,20 @@ class OnboardSensorInterface:
     Gripper state is two driver-joint angles, not an invented aperture measurement.
     """
     CAMERA_NAMES={'navigation':'robot_0/navigation_cam','wrist':'robot_0/wrist_cam'}
+    # Conservative known gripper envelopes (body, centre, half) and the body-name tag that gets the tight 2 mm margin.
+    # Class data so another robot class can describe its own grippers (LinearBot, 2026-12-14); Franka values unchanged.
+    GRIPPER_ENVELOPES=(('robot_0/gripper/base',(0.,0.,.08),(.10,.10,.13)),)
+    FINE_MARGIN_TAG='/gripper/'
     ARM_NAMES=tuple(f'robot_0/fr3_joint{i}' for i in range(1,8))
     GRIPPER_NAMES=('robot_0/gripper/left_driver_joint','robot_0/gripper/right_driver_joint')
+
+    def __new__(cls,model,*args,**kwargs):
+        # Robot class by model (2026-12-14): a LinearBot scene (lift joint, no navigation mast) gets the LinearBot
+        # sensor class, so every existing caller of OnboardSensorInterface(model,data) works unchanged on either robot.
+        if cls is OnboardSensorInterface and _is_linearbot(model):
+            from cross_episode_sim.sensors.linearbot_onboard import LinearBotSensorInterface
+            cls=LinearBotSensorInterface
+        return super().__new__(cls)
 
     def __init__(self,model,data,width=640,height=480,max_depth_m=8.):
         if width<=0 or height<=0 or max_depth_m<=0:raise ValueError('Invalid sensor dimensions/range')
@@ -145,6 +165,9 @@ class OnboardSensorInterface:
             for jid in range(m.body_jntadr[bid],m.body_jntadr[bid]+m.body_jntnum[bid]):
                 if jid not in self._allowed:raise ValueError('Non-proprioceptive joint in camera chain')
                 angle=float(d.qpos[m.jnt_qposadr[jid]]-m.qpos0[m.jnt_qposadr[jid]])
+                if m.jnt_type[jid]==mujoco.mjtJoint.mjJNT_SLIDE:
+                    # Prismatic joint (LinearBot lift, 2026-12-14): translate along its axis by the encoder reading.
+                    A=np.eye(4);A[:3,3]=m.jnt_axis[jid]*angle;T=T@A;continue
                 if m.jnt_type[jid]!=mujoco.mjtJoint.mjJNT_HINGE:raise ValueError('Unsupported camera-chain joint')
                 q=np.r_[np.cos(angle/2),m.jnt_axis[jid]*np.sin(angle/2)]
                 A=transform(np.zeros(3),q);pivot=m.jnt_pos[jid]
@@ -207,10 +230,11 @@ class OnboardSensorInterface:
             for gid in range(m.body_geomadr[bid],m.body_geomadr[bid]+m.body_geomnum[bid]):
                 if m.geom_group[gid]==0:continue
                 G=T@transform(m.geom_pos[gid],m.geom_quat[gid])
-                box(optical@G,m.geom_aabb[gid,:3],m.geom_aabb[gid,3:]+(.002 if '/gripper/' in name else .02))
+                box(optical@G,m.geom_aabb[gid,:3],m.geom_aabb[gid,3:]+(.002 if self.FINE_MARGIN_TAG in name else .02))
         # Conservative known gripper envelope covers passive finger linkages.
-        T=self._body_transform(m.body('robot_0/gripper/base').id)
-        box(optical@T,np.array([0.,0.,.08]),np.array([.10,.10,.13]))
+        for body,center,half in self.GRIPPER_ENVELOPES:
+            T=self._body_transform(m.body(body).id)
+            box(optical@T,np.array(center),np.array(half))
         return depth_mask if depth is not None else np.asarray(canvas.filter(ImageFilter.MaxFilter(5)))>0
 
 
@@ -222,8 +246,9 @@ class OnboardSensorInterface:
             T=self._body_transform(bid)
             for gid in range(m.body_geomadr[bid],m.body_geomadr[bid]+m.body_geomnum[bid]):
                 if m.geom_group[gid]==0:continue
-                bounds.append((T@transform(m.geom_pos[gid],m.geom_quat[gid]),m.geom_aabb[gid,:3].copy(),m.geom_aabb[gid,3:]+(.002 if '/gripper/' in name else .02)))
-        bounds.append((self._body_transform(m.body('robot_0/gripper/base').id),np.array([0.,0.,.08]),np.array([.10,.10,.13])))
+                bounds.append((T@transform(m.geom_pos[gid],m.geom_quat[gid]),m.geom_aabb[gid,:3].copy(),m.geom_aabb[gid,3:]+(.002 if self.FINE_MARGIN_TAG in name else .02)))
+        for body,center,half in self.GRIPPER_ENVELOPES:
+            bounds.append((self._body_transform(m.body(body).id),np.array(center),np.array(half)))
         return tuple(bounds)
 
     def capture(self, *, include_robot_mask=True, camera_keys=None):
@@ -254,7 +279,10 @@ class OnboardSensorInterface:
             frames[key]=RGBDCamera(self.CAMERA_NAMES[key]+'_optical',rgb,depth,valid,
                                   self._K[key].copy(),np.zeros(5),self._extrinsic(cid),
                                   self._robot_mask(cid,self._K[key],depth) if include_robot_mask else None,raw_depth,bounds)
-        return SensorPacket(float(self._data.time),frames,self._joints(self.ARM_NAMES),self._joints(self.GRIPPER_NAMES))
+        return SensorPacket(float(self._data.time),frames,self._joints(self.ARM_NAMES),self._joints(self.GRIPPER_NAMES),
+                            extra=self._extra_joints())
+
+    def _extra_joints(self):return None
 
     def close(self):self._renderer.close()
     def __enter__(self):return self

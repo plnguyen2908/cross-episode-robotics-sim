@@ -21,12 +21,24 @@ class ScanConfig:
     sectors: int = 24
     min_valid_fraction: float = .12
     stowed_arm: tuple = (0.,0.,0.,-.2,0.,.6,0.)
+    # Off by default. On: the first accepted pose after lost tracking (a verified keyframe relocalization; bridges
+    # do not run while lost) re-anchors the heading instead of ending the scan as a pose jump. A correction (< 1 rad)
+    # counts as swept (a backward one lengthens the turn); one in the turning direction marks its arc as seen (the
+    # camera did sweep it; the estimate lagged). Larger corrections only re-anchor. LinearBot: a frame-to-frame bridge
+    # facing a blank wall under-counted an in-place turn by 17 deg; relocalization then put it right (true -170.3,
+    # relocalized -169.1) and the 0.25 rad rule ended exploration (e4_st29, 2026-12-21).
+    reanchor_after_loss: bool = False
+    # Off (0) by default. With re-anchoring: after this many losses at the same heading (within 15 deg) the scan
+    # completes with that arc left blank. Recovery turns back to stored keyframes (the only views it can relocalize
+    # on), so a scan cannot turn through a featureless wall: e7_st29 lost tracking 8 times at one heading and spent
+    # the whole run's recovery budget there. A bare wall has nothing to map; exploration travels on.
+    blank_arc_losses: int = 0
 
     def __post_init__(self):
         if self.sectors < 8 or any(not np.isfinite(x) or x <= 0 for x in
             (self.yaw_speed,self.yaw_acceleration,self.max_seconds,self.sensor_timeout,self.radius,self.margin,self.height)):
             raise ValueError('Invalid scan parameters')
-        if not 0<self.min_valid_fraction<=1 or len(self.stowed_arm)!=7 or not np.isfinite(self.stowed_arm).all():raise ValueError('Invalid scan sensing/posture configuration')
+        if not 0<self.min_valid_fraction<=1 or len(self.stowed_arm) not in (6,7) or not np.isfinite(self.stowed_arm).all():raise ValueError('Invalid scan sensing/posture configuration')
 
 
 @dataclass(frozen=True)
@@ -77,7 +89,8 @@ class LocalScanSkill:
         self.config=config; self.started=None; self.last_time=None
         self.last_observation=None; self.previous_yaw=None; self.initial_yaw=None
         self.swept=0.; self.velocity=0.; self.seen=set(); self.terminal=None
-        self.nearest=None; self.nearest_point=None
+        self.nearest=None; self.nearest_point=None; self.lost_since_observation=False; self.reanchors=0
+        self.last_observed_at=None; self.loss_yaws=[]; self.blank_arc=None
 
     def _result(self,status,complete=False):
         if status!='scanning': self.velocity=0.
@@ -91,6 +104,29 @@ class LocalScanSkill:
         pose=np.asarray(tracking.T_map_base)
         if pose.shape!=(4,4) or not np.isfinite(pose).all():return 'invalid_pose'
         yaw=math.atan2(pose[1,0],pose[0,0])
+        # Lost tracking is often handled outside the scan (the explorer's recovery look), so the scan is not stepped
+        # while lost: a gap since its last observation or a relocalized status also marks re-acquisition (e5_st29).
+        regained=self.lost_since_observation or getattr(tracking,'status',None)=='relocalized' or (
+            self.last_observed_at is not None and packet.timestamp-self.last_observed_at>.3)
+        self.last_observed_at=packet.timestamp
+        if self.previous_yaw is not None and self.config.reanchor_after_loss and regained and self.config.blank_arc_losses:
+            lost_at=self.previous_yaw
+            same=[a for a in self.loss_yaws if abs(math.atan2(math.sin(a-lost_at),math.cos(a-lost_at)))<math.radians(15)]
+            self.loss_yaws.append(lost_at)
+            if len(same)+1>=self.config.blank_arc_losses:
+                self.blank_arc=dict(heading=lost_at,losses=len(same)+1,swept=self.swept,sectors=len(self.seen))
+                return 'scan_blank_arc'
+        if self.previous_yaw is not None and self.config.reanchor_after_loss and regained:
+            delta=math.atan2(math.sin(yaw-self.previous_yaw),math.cos(yaw-self.previous_yaw))
+            if abs(delta)<1.:
+                if self.swept*delta>0:
+                    # the camera did sweep this arc (accepted bridge frames); only the estimate lagged
+                    start=(self.previous_yaw-self.initial_yaw)%(2*math.pi)
+                    for f in np.linspace(0.,1.,int(abs(delta)/(2*math.pi)*self.config.sectors)+2):
+                        self.seen.add(int(((start+f*delta)%(2*math.pi))/(2*math.pi)*self.config.sectors)%self.config.sectors)
+                self.swept+=delta   # backward: the estimate had run ahead; the turn continues by that much
+            self.previous_yaw=yaw;self.reanchors+=1
+        self.lost_since_observation=False
         if self.previous_yaw is not None:
             delta=math.atan2(math.sin(yaw-self.previous_yaw),math.cos(yaw-self.previous_yaw))
             if abs(delta)>.25: return 'pose_jump'
@@ -110,12 +146,15 @@ class LocalScanSkill:
         if now-self.started>=self.config.max_seconds:
             self.terminal='scan_budget_exhausted';return self._result(self.terminal)
         if not np.allclose(packet.arm.position,self.config.stowed_arm,atol=.05):return self._result('arm_not_stowed')
-        if not tracking.accepted:return self._result('tracking_lost')
+        if not tracking.accepted:
+            self.lost_since_observation=True;return self._result('tracking_lost')
         if abs(packet.timestamp-tracking.timestamp)>1e-6:return self._result('unsynchronized_observation')
         if not 0<=now-packet.timestamp<=self.config.sensor_timeout:return self._result('stale_observation')
         if packet.timestamp!=self.last_observation:
             self.last_observation=packet.timestamp
             reason=self._observe(packet,tracking)
+            if reason=='scan_blank_arc':
+                self.terminal='scan_complete';return self._result(self.terminal,True)
             if reason:
                 self.terminal=reason;return self._result(reason)
         remaining=2*math.pi-self.swept

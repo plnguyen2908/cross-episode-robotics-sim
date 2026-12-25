@@ -16,6 +16,7 @@ class Keyframe:
 class KeyframeTracker:
     def __init__(self, K, mount, min_inliers=12, planar_base=True, feature_width=None, feature_backend='opencv'):
         self.K=K.copy();self.mount=mount.copy();self.min_inliers=min_inliers;self.planar_base=planar_base
+        self.relocalization_gate=None   # optional pose -> bool, set by the hybrid tracker (off by default)
         if feature_width is not None and feature_width<32:raise ValueError("feature_width must be at least 32")
         self.feature_width=feature_width
         if feature_backend=='opencv':self.detector=cv2.SIFT_create(nfeatures=1800,contrastThreshold=.02)
@@ -98,6 +99,7 @@ class KeyframeTracker:
         else:candidates+=list(range(max(0,len(self.frames)-3),len(self.frames)))
         best=None;chosen=None
         local_match=None;local_checked=False
+        out_of_range=0
         for j in dict.fromkeys(candidates):
             found=self.register(self.frames[j],uv,xyz,desc)
             if found is None:continue
@@ -107,6 +109,10 @@ class KeyframeTracker:
             change=np.linalg.inv(self.pose)@pose
             angle=np.arccos(np.clip((np.trace(change[:3,:3])-1)/2,-1,1))
             if not self.lost and (np.linalg.norm(change[:3,3])>.2 or angle>.3):continue
+            # Lost with a motion bound (LinearBot): skip look-alike views elsewhere in the house so a weaker but
+            # in-range match is still chosen, instead of discarding the frame after picking the far one.
+            if self.lost and self.relocalization_gate is not None and not self.relocalization_gate(pose):
+                out_of_range+=1;continue
             # Repeated surfaces can fit an old keyframe but jump sideways.
             # Verify revisits against consecutive RGB-D observations, before
             # mutating the pose. Lost-state recovery is verified separately.
@@ -126,7 +132,11 @@ class KeyframeTracker:
             if best is None or n>best[1]:best=found;chosen=j
             if j==self.anchor and n>=60 and not self.lost and self.index%20!=0:break
         if best is None:
-            self.lost=True;self.recovery_candidate=None;return None,0,float('inf'),'no verified keyframe match'
+            self.lost=True;self.recovery_candidate=None
+            if out_of_range:
+                self.events.append(dict(index=self.index,keyframe=None,event='relocalization beyond motion bound',candidates=out_of_range))
+                return None,0,float('inf'),'relocalization beyond motion bound'
+            return None,0,float('inf'),'no verified keyframe match'
         pose,n,rmse=best
         if self.planar_base:
             base=pose@np.linalg.inv(self.mount)
@@ -144,6 +154,9 @@ class KeyframeTracker:
                 self.recovery_candidate=pose.copy()
                 return None,n,rmse,'recovery inconsistent'
             self.recovery_candidate=None
+            if self.relocalization_gate is not None and not self.relocalization_gate(pose):
+                self.events.append(dict(index=self.index,keyframe=chosen,event='relocalization beyond motion bound'))
+                return None,n,rmse,'relocalization beyond motion bound'
             status='relocalized';self.events.append(dict(index=self.index,keyframe=chosen,event=status))
         elif chosen<self.anchor-1:status='revisited';self.events.append(dict(index=self.index,keyframe=chosen,event=status))
         self.lost=False;self.pose=pose;self.anchor=chosen

@@ -46,8 +46,36 @@ def straight_escape(checker,pose,step=ESCAPE_STEP,limit=ESCAPE_LIMIT):
     return None
 
 
+
+def planar_escape(checker,pose,step=ESCAPE_STEP,limit=ESCAPE_LIMIT,reached=None,reach=1.5):
+    """As straight_escape, for a base that also drives sideways: (pose, True when it is on open floor) or None.
+
+    Soup-station t8: parked at a counter end with a wall 0.6 m to the left, straight back ran the lift into the wall's
+    margin while back and to the right was clear. The observed contact never grows along the way and, once clear, the
+    slide stays clear. `reached(xy)`: on open transit floor; the shortest slide that gets there wins, else the shortest
+    one that ends clear within `limit`.
+    """
+    pose=np.asarray(pose,float);first=checker.contact_count(pose);clear=None;open_=None
+    for off in (0.,15.,-15.,30.,-30.,45.,-45.,60.,-60.,75.,-75.,90.,-90.,105.,-105.,120.,-120.):
+        a=pose[2]+np.pi+np.deg2rad(off);direction=np.array([np.cos(a),np.sin(a)]);count=first;freed=False
+        for k in range(1,int(round((limit if reached is None else reach)/step))+1):
+            if open_ is not None and k>=open_[0]:break
+            p=pose.copy();p[:2]+=k*step*direction
+            if checker.clear(p):
+                if not freed and k*step<=limit+1e-9 and (clear is None or k<clear[0]):clear=(k,p)
+                freed=True;count=0
+                if reached is not None and reached(p[:2]):open_=(k,p);break
+                continue
+            now=checker.contact_count(p)
+            if freed or now>count:break
+            count=now
+    if open_ is not None:return open_[1],True
+    return None if clear is None or first==0 else (clear[1],False)
+
+
 class ObservedUndock:
-    def __init__(self,docking,*,max_distance=1.5,goal_heading=None,planner=None,erode_goals=True,runtime_collision_stop=True,motion_config=None,goal_pose_required=False):
+    def __init__(self,docking,*,max_distance=1.5,goal_heading=None,planner=None,erode_goals=True,runtime_collision_stop=True,motion_config=None,goal_pose_required=False,escape_limit=ESCAPE_LIMIT,sideways_escape=False):
+        self.escape_limit=escape_limit;self.sideways_escape=sideways_escape;self.slide=None;self.slide_speed=0.
         self.goal_pose_required=goal_pose_required
         self.motion_config=motion_config
         self.runtime_collision_stop=runtime_collision_stop
@@ -127,6 +155,35 @@ class ObservedUndock:
             if own is None:dock.__dict__.pop('make_checker',None)
             else:dock.make_checker=own
 
+    def _slide_step(self,packet,pose,now):
+        """Drive the checked sideways back-off at constant heading; every step re-checked against the observed map."""
+        dock=self.docking;stop=lambda status:dict(status=status,forward=0.,yaw=0.)
+        delta=self.slide[:2]-pose[:2];distance=float(np.linalg.norm(delta))
+        if distance<.02:
+            self.slide_speed=max(0.,self.slide_speed-.008)
+            if self.slide_speed<=1e-9:
+                self.slide=None;self.started=now;self.velocity[:]=0.
+                dock.events.append(dict(event='undock_escape_complete',position=pose[:2].tolist()))
+                if self.slide_to_open:return stop('undock_complete')
+            return stop('observed_undock_to_transit')
+        if packet.timestamp!=self.last_frame:
+            dock.checker=dock.make_checker(pose,packet.arm.position);self.last_frame=packet.timestamp
+            # planned with the full margin; followed with 1.5 cm less, so a centimetre of pose jitter does not stop it
+            if hasattr(dock.checker,'margin'):
+                if not hasattr(dock.checker,'nominal_margin'):dock.checker.nominal_margin=dock.checker.margin
+                dock.checker.margin=max(0.,dock.checker.nominal_margin-.015)
+        checker=dock.checker;direction=delta/distance
+        self.slide_speed+=float(np.clip(min(.15,.8*distance)-self.slide_speed,-.008,.008))
+        ahead=pose.copy();ahead[:2]+=direction*min(distance,self.slide_speed*.3+self.slide_speed**2/.8)
+        if not checker.clear(ahead) and checker.contact_count(ahead)>checker.contact_count(pose):
+            self.slide=None;self.slide_speed=0.;self.replans+=1;self.started=now
+            dock.events.append(dict(event='undock_clearance_stop',detail=checker.detail,sideways=True))
+            if self.replans>2:self.error='undock_clearance_stop'
+            return stop(self.error or 'observed_undock_to_transit')
+        c,s=np.cos(pose[2]),np.sin(pose[2]);turn=(self.slide[2]-pose[2]+np.pi)%(2*np.pi)-np.pi
+        return dict(status='observed_undock_to_transit',forward=float(self.slide_speed*(c*direction[0]+s*direction[1])),
+                    lateral=float(self.slide_speed*(-s*direction[0]+c*direction[1])),yaw=float(np.clip(1.5*turn,-.15,.15)))
+
     def step(self,packet,tracking,free,now):
         stop=lambda status:dict(status=status,forward=0.,yaw=0.)
         if not tracking.accepted:return stop('tracking_lost')
@@ -134,6 +191,7 @@ class ObservedUndock:
         if self.started is None:self.started=now
         if now-self.started>self.budget:self.error='undock_timeout';return stop(self.error)
         dock=self.docking
+        if self.slide is not None:return self._slide_step(packet,pose,now)
         if self.follower is None:
             # Plan with more clearance than the per-step check requires, so
             # small tracking errors do not trip it beside an opened door
@@ -161,7 +219,20 @@ class ObservedUndock:
                     # Last resort from a pose inside the margin: straight out of
                     # it, never deeper into any observed point, then plan the
                     # departure again from the clear pose.
-                    escape=straight_escape(nominal,pose) if standing_blocked and counter is not None else None
+                    escape=straight_escape(nominal,pose,limit=self.escape_limit) if standing_blocked and counter is not None else None
+                    if escape is None and self.sideways_escape and counter is not None:
+                        region=self.goal_region
+                        def reached(xy):
+                            col,row=dock.grid.world_to_cell(np.asarray(xy)[None,:2])[0]
+                            return bool(0<=row<region.shape[0] and 0<=col<region.shape[1] and region[row,col])
+                        slide=planar_escape(nominal,pose,limit=self.escape_limit,reached=reached)
+                        if slide is not None:
+                            slide,self.slide_to_open=slide
+                            self.slide=slide;self.slide_speed=0.;self.started=now;self.budget=25.;self.departure_start=pose[:2].copy()
+                            dock.events.append(dict(event='undock_sideways_escape',to_open_floor=self.slide_to_open,contact_points=int(counter(pose)),
+                                offset_base=np.round((slide[:2]-pose[:2])@np.array([[np.cos(pose[2]),-np.sin(pose[2])],[np.sin(pose[2]),np.cos(pose[2])]]),3).tolist(),
+                                reason='standing pose is inside the margin; straight back and forward are not clear'))
+                            return stop('observed_undock_to_transit')
                     if escape is None:
                         self.error='undock_route_unverified';return stop(self.error)
                     dock.checker=nominal;dock.path=[escape];dock.goal=escape;self.escaping=True
@@ -240,13 +311,16 @@ class ObservedUndock:
             # step is allowed if it never increases the contact; once clear
             # the full check applies again.
             counter=getattr(dock.checker,'contact_count',None)
-            start_contact=counter(pose) if counter is not None and np.linalg.norm(pose[:2]-self.departure_start)<.4 and not dock.checker.clear(pose) else 0
+            start_contact=counter(pose) if counter is not None and np.linalg.norm(pose[:2]-self.departure_start)<max(.4,self.escape_limit+.05) and not dock.checker.clear(pose) else 0
             for t in np.arange(0,.25+max(abs(command[0])/.4,abs(command[1])/.8)+.02,.02):
                 v=np.sign(command[0])*max(0,abs(command[0])-.4*max(0,t-.25))
                 w=np.sign(command[1])*max(0,abs(command[1])-.8*max(0,t-.25))
                 p[:2]+=v*.02*np.array([np.cos(p[2]),np.sin(p[2])]);p[2]+=w*.02
                 if not dock.checker.clear(p):
-                    if start_contact and counter(p)<=start_contact:
+                    # backing out of a LinearBot counter dock: a millimetre of pose wobble adds a point or two to the
+                    # dozens it is leaving behind (soup-station t8 stopped three times at 51)
+                    slack=max(4,.1*start_contact) if self.sideways_escape and getattr(self,'escaping',False) else 0
+                    if start_contact and counter(p)<=start_contact+slack:
                         if not getattr(self,'escape_logged',False):
                             self.escape_logged=True
                             dock.events.append(dict(event='undock_escape_from_contact',contact_points=start_contact,detail=dock.checker.detail))

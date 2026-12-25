@@ -9,7 +9,7 @@ POINTING_LABELS={'dining table':'dining table','kitchen':'kitchen counter'}
 
 class FurnitureMap:
     def __init__(self,pointer,segmenter,remembered=()):
-        self.pointer=pointer;self.segmenter=segmenter;self.landmarks=[];self.events=[]
+        self.pointer=pointer;self.segmenter=segmenter;self.landmarks=[];self.events=[];self.rejections=[]   # sightings refused by distinct_station_radius / confirm_radius
         # This task has one kitchen station and one dining-table destination.
         # Collapse legacy surface fragments; retain the strongest observed anchor.
         for label in LABELS:
@@ -18,15 +18,41 @@ class FurnitureMap:
                 item=copy.deepcopy(max(candidates,key=lambda x:x['observations']))
                 item['label']=label;self.landmarks.append(item)
         self.query_views={label:[] for label in LABELS}
+        # Optional (None = off): the two stations are different furniture, so a sighting of one label within this
+        # horizontal distance of the other's confirmed landmark is rejected. At the kitchen stand-off the pointer
+        # labelled the counter 'dining table' twice and exploration ended in the kitchen (e14_st40, LinearBot).
+        self.distinct_station_radius=None
+        # With the radius set, a sighting at the other station's surface height (within .04 m) and within this distance
+        # is also that station: kitchen counters run several metres, and two st40 runs confirmed another part of the
+        # counter (z .92, 1.6 m from the counter landmark) as the dining table (real table surface ~.80).
+        self.same_surface_reach=3.
+        # Optional (None = off): confirmation needs two sightings within this horizontal distance. The pointer answers
+        # nearly every 'dining table' query with some point, and each label keeps one landmark, so two sightings of
+        # different objects confirmed a sofa as the table (e16_st40, LinearBot). A far sighting restarts an unconfirmed
+        # candidate there and is ignored for a confirmed landmark.
+        self.confirm_radius=None
 
     def add(self,label,points,pose,timestamp):
         points=np.asarray(points)
         if label not in LABELS or len(points)<30 or not np.isfinite(points).all():return
         lo,hi=np.percentile(points,[5,95],axis=0);position=np.median(points,axis=0)
+        if self.distinct_station_radius is not None:
+            def same_station(x):
+                gap=np.linalg.norm(np.array(x['position'])[:2]-position[:2])
+                return gap<self.distinct_station_radius or (gap<self.same_surface_reach and abs(x['position'][2]-position[2])<.04)
+            other=[x for x in self.landmarks if x['label']!=label and x['observations']>=2 and same_station(x)]
+            if other:
+                self.rejections.append(dict(timestamp=float(timestamp),label=label,rejected='at_other_station',station=other[0]['label'],position=position.tolist()))
+                return None
         matches=[x for x in self.landmarks if x['label']==label]
         if matches:
             item=min(matches,key=lambda x:np.linalg.norm(np.array(x['position'])-position))
             if timestamp<=item['last_seen']:return item
+            if self.confirm_radius is not None and not item.get('reached') and np.linalg.norm(np.array(item['position'])[:2]-position[:2])>self.confirm_radius:
+                if item['observations']>=2:
+                    self.rejections.append(dict(timestamp=float(timestamp),label=label,rejected='far_from_confirmed',position=position.tolist()))
+                    return None
+                item.update(observations=0,viewpoints=[],evidence=[])
         else:
             item=dict(id=f'furniture_{len(self.landmarks):03d}',label=label,observations=0,viewpoints=[],evidence=[])
             self.landmarks.append(item)

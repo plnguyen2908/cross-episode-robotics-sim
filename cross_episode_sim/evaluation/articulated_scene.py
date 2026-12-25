@@ -240,7 +240,7 @@ def _saved(source):
     return model, data
 
 
-def _rebuild(source, old):
+def _rebuild(source, old, robot=None):
     """Compile the episode's own saved scene.xml with the current compiler.
 
     Uses only files saved in the episode folder (no generator code, no house
@@ -256,7 +256,7 @@ def _rebuild(source, old):
     spawn = manifest['robot_spawn']
     from cross_episode_sim.evaluation.stove_knobs import remove_extra_stove_knobs
     model, _, _ = make_house(source/'scene.xml', dynamic, spawn[:2], spawn[2] if len(spawn) > 2 else 0.,
-                             manifest.get('robot', 'franka_tidybot'), spec_edit=remove_extra_stove_knobs)
+                             robot or manifest.get('robot', 'franka_tidybot'), spec_edit=remove_extra_stove_knobs)
     return model
 
 
@@ -272,11 +272,85 @@ def grip_force_for_current_scene():
     return GRIP_FORCE_BY_TASK.get(os.environ.get('EVAL_SCENE_TASK'))
 
 
+ROBOT_PREFIX = 'robot_0/'
+
+
+def _load_saved_scene_robot(source, robot, tolerance=1e-4):
+    """The saved episode with a different robot standing at the recorded start (LinearBot sensor port, 2026-12-14).
+
+    Everything that is not the robot (house, fixtures with all joints, objects, their physical parameters, visuals
+    and initial state) is copied by name exactly as _load_saved_scene does; the robot is the requested embodiment,
+    initialised at the saved robot's base pose in its own travel posture. Non-robot bodies must not move.
+    """
+    old, old_data = _saved(source)
+    new = _rebuild(source, old, robot=robot)
+    maps = _element_maps(old, new)
+    def robot_name(kind, i):
+        if kind == 'geom':
+            return old.body(int(old.geom_bodyid[i])).name.startswith(ROBOT_PREFIX)
+        if kind == 'dof':
+            return old.joint(int(old.dof_jntid[i])).name.startswith(ROBOT_PREFIX)
+        getter = dict(body=old.body, jnt=old.joint, actuator=old.actuator, site=old.site, tendon=old.tendon,
+                      eq=old.eq, cam=old.camera, light=old.light)[kind]
+        return (getter(i).name or '').startswith(ROBOT_PREFIX)
+    maps = {k: {i: j for i, j in m.items() if not robot_name(k, i)} for k, m in maps.items()}
+    for kind, mapping in maps.items():
+        if mapping:
+            src = np.fromiter(mapping.keys(), int); dst = np.fromiter(mapping.values(), int)
+            for name in _physical_fields(old, kind):
+                getattr(new, name)[dst] = getattr(old, name)[src]
+    for field in ('timestep', 'gravity', 'wind', 'magnetic', 'density', 'viscosity', 'impratio', 'tolerance',
+                  'iterations', 'ls_iterations', 'integrator', 'cone', 'solver', 'noslip_iterations'):
+        setattr(new.opt, field, getattr(old.opt, field))
+    copy_saved_visual(old, new)
+    removed = _removed_bodies(old, new)
+    lost = [old.body(b).name for b in range(1, old.nbody) if old.body(b).name not in removed
+            and not old.body(b).name.startswith(ROBOT_PREFIX) and b not in maps['body']]
+    if lost:
+        raise RuntimeError(f'Robot-swapped scene lacks saved bodies: {lost[:6]}')
+    data = mujoco.MjData(new)
+    from cross_episode_sim.robot.embodiment import embodiment_for
+    pose = [float(old_data.joint(ROBOT_PREFIX + n).qpos[0]) for n in ('base_x', 'base_y', 'base_theta')]
+    embodiment_for(robot).initialize(new, data, pose)
+    data.time = old_data.time
+    names = {new.joint(j).name: j for j in range(new.njnt)}
+    for j in range(old.njnt):
+        name = old.joint(j).name
+        if name.startswith(ROBOT_PREFIX) or name not in names:
+            continue
+        k = names[name]
+        nq, nv = _JOINT_SIZES[int(old.jnt_type[j])]
+        data.qpos[new.jnt_qposadr[k]:new.jnt_qposadr[k]+nq] = old_data.qpos[old.jnt_qposadr[j]:old.jnt_qposadr[j]+nq]
+        data.qvel[new.jnt_dofadr[k]:new.jnt_dofadr[k]+nv] = old_data.qvel[old.jnt_dofadr[j]:old.jnt_dofadr[j]+nv]
+    for a, k in maps['actuator'].items():
+        data.ctrl[k] = old_data.ctrl[a]
+    if old.nmocap == new.nmocap:
+        data.mocap_pos[:] = old_data.mocap_pos; data.mocap_quat[:] = old_data.mocap_quat
+    mujoco.mj_forward(new, data)
+    gaps = [(float(np.linalg.norm(data.body(old.body(b).name).xpos - old_data.body(old.body(b).name).xpos)),
+             old.body(b).name) for b in maps['body']]
+    worst = max(gaps)
+    if worst[0] > tolerance:
+        raise RuntimeError(f'Robot-swapped scene moves saved body {worst[1]} by {worst[0]*1000:.3f} mm')
+    return new, data, dict(rebuilt=True, robot=robot, saved_robot_base_pose=pose, max_body_gap_m=worst[0],
+                           tolerance_m=tolerance, removed_stove_knobs=sorted(removed))
+
+
 def load_saved_scene(source, tolerance=1e-4):
-    """Return (model, data, report) for a saved episode as every evaluated method sees it."""
+    """Return (model, data, report) for a saved episode as every evaluated method sees it.
+
+    CES_EVAL_ROBOT (2026-12-14) puts a different robot class in the saved episode (e.g. linearbot); unset or equal
+    to the saved robot keeps the unchanged path.
+    """
     from cross_episode_sim.evaluation.stove_knobs import paint_kept_knobs, PAINTED_TASKS
+    import os
     source = Path(source)
-    model, data, report = _load_saved_scene(source, tolerance)
+    robot = os.environ.get('CES_EVAL_ROBOT')
+    saved_robot = json.loads((source/'task_manifest.json').read_text()).get('robot', 'franka_tidybot')
+    if robot and robot != saved_robot:
+        model, data, report = _load_saved_scene_robot(source, robot, tolerance)
+    else:
+        model, data, report = _load_saved_scene(source, tolerance)
     task = json.loads((source/'config.json').read_text()).get('task') if (source/'config.json').exists() else None
     report['painted_knobs'] = paint_kept_knobs(model) if task in PAINTED_TASKS else []
     from cross_episode_sim.visuals.baked import sync_baked_colors
