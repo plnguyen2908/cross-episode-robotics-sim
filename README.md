@@ -16,6 +16,7 @@ one continuous physics scene, and an independent checker decides success.
 | Install and load a scene | [Installation](#installation), then [Realistic scenes](#realistic-blender-baked-scenes) |
 | Generate demonstrations | [Generate demonstrations](#generate-demonstrations) |
 | Run LinearBot from its own cameras | [docs/linearbot_sensor_skills.md](docs/linearbot_sensor_skills.md) |
+| Set up the real LinearBot | [LinearBot on a real robot](#linearbot-on-a-real-robot) |
 | Evaluate a planner on the 300 test episodes | [docs/household_evaluation.md](docs/household_evaluation.md) (separate setup) |
 | Download the recorded dataset | [plnguyen2908/cross-episodic-sim](https://huggingface.co/datasets/plnguyen2908/cross-episodic-sim) |
 | Add a task or change a skill | [Code ownership](#code-ownership-and-extension-points) |
@@ -226,6 +227,55 @@ diagnostics only, never planner/VLA inputs. `house_overview.png` is a diagnostic
 Keep mast collision geometry enabled. Camera changes require saved-trajectory
 clearance checks and fresh composite physics tests, not just an initial-tuck render.
 Older saved videos retain their original camera conventions.
+
+## LinearBot on a real robot
+
+**Status:** the camera-only skills (explore, drive, dock, pick, place) have run in simulation only. This repository has
+no driver for the real robot. You write one that reads the joints, sends position targets and returns camera images,
+then connect it in four places. The code is in [Connect a real robot](docs/linearbot_sensor_skills.md#connect-a-real-robot).
+The skills keep a MuJoCo model of the robot alone, updated from the real joint readings, to work out where the arms and
+cameras are.
+
+### What to configure
+
+| Setting | Simulated value | Where |
+| --- | --- | --- |
+| Robot model | v8: two YAM arms, D405 wrist cameras, lift | `CES_LINEARBOT_DIR` = your folder with `linearbot_holobase.xml` |
+| Joint zeros and signs | Arms at 0 rad = tucked. Each finger -0.0475 m = open, 0 = closed. Lift 0.16 to 1.16 m, travels at 0.49 m | Convert in your driver; the values are in `cross_episode_sim/robot/profile.py` |
+| Base frame | The robot's front is the model's -y axis, so `base_theta` = front heading + 90 degrees | Convert in your driver |
+| Camera intrinsics | 640x480. Focal length 625 px (`nav_cam_1`, `nav_cam_2`, `top_cam`), 433 px (`left_cam`, `right_cam`) | `self._K` in `cross_episode_sim/sensors/onboard.py` |
+| Camera positions | From the robot model | Your measured camera poses in `linearbot_holobase.xml` |
+| Base speed, exploring | 0.4 m/s, 0.6 rad/s; 0.5 rad/s when looking around | `speed`, `yaw_speed` in `cross_episode_sim/navigation/house_exploration.py`; `yaw_speed` in `local_scan.py` beside it |
+| Base speed, between rooms | 0.52 m/s, 0.75 rad/s; carrying 0.30, 0.45; carrying by the rim 0.22, 0.10 | `sp_,yw_` in `scripts/test_fixed_map_transit.py` |
+| Base speed, docking | Same three pairs, as averages; the peak is 1.5 times higher | `LinearBotApproach` in `cross_episode_sim/linearbot/sensor_docking.py` |
+| Lift speed | 0.2 m/s | `move_lift` in `cross_episode_sim/linearbot/sensor_skills.py` |
+| Arm speed | 0.32 rad/s (joints 1-3), 0.12 rad/s (joints 4-6), worked out from the simulated motors | `joint_speed_limits` in `sensor_skills.py` |
+| Grip on a cup's rim | Finger target 3 mm past contact, which is 12 N with the simulated finger motor | `LB_CUP_HOLD_N` (target = value / 4000 m); tune it on the real hand |
+| Grip on everything else | Fingers told to close fully; the simulated motor stops at 20 N | Set the force limit in your gripper driver |
+
+**Set the speeds before the first drive.** `CES_REAL_ROBOT_LIMITS=1` does **not** slow these skills; it only affects
+demonstration generation. For comparison, our real-robot teleoperation used 0.25 m/s, 0.78 rad/s, 0.15 m/s² and
+0.5 rad/s² for the base and 0.1 m/s for the lift. Limit speed in your driver as well.
+
+### Differences to expect
+
+- **The skills stop to think.** Simulated time stands still while the models run. In one 3-room run, exploring took
+  211 s of robot time but 35 minutes of real time. Send position targets that the robot holds, so it waits safely; do
+  not send it speeds that keep running.
+- **Hitting something does not stop a motion.** The skills record tracking errors and carry on. Use a hardware
+  emergency stop and set force limits in the motor drivers.
+- **Real depth is worse.** Simulated depth has no noise. The skills also ignore lens distortion, so undistort the images
+  and align depth to colour first.
+- **There is no simulator truth.** `private_checkpoint`, `TRUTH` and `SCORE` say nothing about the real room. Check the
+  result yourself.
+
+### Suggested order
+
+1. Read joints only: move each joint by hand and check that the model moves the same way.
+2. Check the cameras: a table seen by the front, head and wrist cameras should be at the same place and height.
+3. With the arms empty and the speeds low, move one joint, then the lift, each gripper and the base.
+4. Pick one bowl from a counter, starting right in front of it. Then place it.
+5. Explore one room, then drive between rooms, then run the full task.
 
 ## Atomic skills and videos
 
